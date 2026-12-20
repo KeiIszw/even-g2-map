@@ -11,7 +11,7 @@ Even Realities G2（Even Hub SDK v0.0.16）向けのマップ＆AI ナビゲー�
   - 中央（x:260〜408）と左中段（y:100〜236）は何も置かず前方視界を確保。スマホのプレビューも同じ比率の 2:1 黒枠で確認できる。
   - 進行方向上向き（ヘディングアップ）と北上固定（ノースアップ）を切替可能。
 - **地図 API（OpenStreetMap 既定 / Google Maps 切替）**
-  - **デフォルト（API キー不要）**: CartoDB Dark Matter No Labels（OSM ベース黒背景道路タイル）＋ Photon / Nominatim 場所検索 ＋ OSRM（車・徒歩・自転車）。
+  - **デフォルト（API キー不要）**: OpenStreetMap Japan タイル（`tile.openstreetmap.jp`、フォールバック `tile.openstreetmap.org`）から道路色抽出で黒背景 HUD 化 ＋ Photon / Nominatim 場所検索 ＋ OSRM（車・徒歩・自転車）。
   - **Google Maps 切替**: Google Places API (New) ＋ Google Routes API v2（車・徒歩・自転車・**公共交通機関**対応）＋ 任意で Google Static Maps ダークタイル。
 - **移動手段切替**: 徒歩 / 車 / 自転車 / 公共交通機関（G2 メニュー、ダブルタップ、スマホ画面、音声のすべてから切替可能）。
 - **AI トークウィンドウ & 音声目的地設定（xangi / Muse / カスタム + Groq STT）**

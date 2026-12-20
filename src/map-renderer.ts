@@ -4,9 +4,10 @@
  * Even G2 の Micro-LED ディスプレイは黒（輝度 0）が透過し、白（輝度 255）が最大輝度の
  * 緑発光になる。運転中の前方視界を妨げないよう、地図は右下の 160×124 px だけに描く。
  * 本モジュールはオフスクリーン Canvas（160×124 px）に以下を描画する:
- * 1. ラベルなしダーク道路地図タイル（既定: OSM ベース CartoDB Dark Matter No Labels、
- *    設定時: Google Static Maps ダークスタイル）をヘディングアップまたはノースアップで回転描画
- * 2. 黒背景クリップ＋道路強調の輝度補正（視界を遮らない純正 HUD トーン）
+ * 1. 無料・API キー不要の OpenStreetMap Japan タイル（`tile.openstreetmap.jp`、フォールバック
+ *    `tile.openstreetmap.org`）または Google Static Maps ダークタイルをヘディングアップ／
+ *    ノースアップで回転描画
+ * 2. 道路色抽出（OSM）または輝度補正（Google ダーク）で背景を完全黒（透過）にし道路網だけを浮かび上がらせる
  * 3. 高輝度のルートポリライン（公共交通機関区間は破線＋駅印）・次ターン強調・目的地ピン
  * 4. 現在地ナビ矢印（進行方向上向き時は画面やや下に配置し前方視界を確保）・コンパス・スケールバー
  * 5. 画像コンテナ 1 枚（160×124。SDK 上限 288×144 以内）へ送る 4bit グレースケール PNG を 1 枚出力
@@ -60,11 +61,23 @@ export interface RenderedMapFrame {
   hash: number
 }
 
-/** CartoDB Dark Matter No Labels のサブドメインをタイル座標で分散する。 */
-function cartoDarkTileUrl(z: number, x: number, y: number): string {
-  const hosts = ['a', 'b', 'c', 'd'] as const
-  const host = hosts[Math.abs(x + y) % hosts.length]
-  return `https://${host}.basemaps.cartocdn.com/dark_nolabels/${z}/${x}/${y}.png`
+/** 描画した背景タイルの種類。G2 向け黒背景・道路抽出フィルタの切替に使う。 */
+type BackgroundTileKind = 'osm-bright' | 'google-dark' | 'none'
+
+/**
+ * 無料・API キー不要・CORS 許可の OpenStreetMap タイル URL を返す。
+ *
+ * CARTO タイルは匿名アクセス時に "API KEY REQUIRED" のプレースホルダー画像を返すため
+ * 使用しない（2026-12-20 実画像確認済み）。
+ * 第 1 優先は日本向けで高速かつ道路色の分離が鮮明な OpenStreetMap Japan (`osm-bright-ja`)、
+ * 失敗時は OpenStreetMap 公式標準タイルへフォールバックする。
+ */
+function osmPrimaryTileUrl(z: number, x: number, y: number): string {
+  return `https://tile.openstreetmap.jp/styles/osm-bright-ja/${z}/${x}/${y}.png`
+}
+
+function osmFallbackTileUrl(z: number, x: number, y: number): string {
+  return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
 }
 
 /**
@@ -118,14 +131,16 @@ export class G2MapRenderer {
     ctx.save()
     ctx.translate(anchorX, anchorY)
     ctx.rotate(rotationRad)
-    const drewAnyTile = this.drawBackgroundTiles(ctx, fix, centerWorld, zoom, config)
-    if (!drewAnyTile) {
+    const tileKind = this.drawBackgroundTiles(ctx, fix, centerWorld, zoom, config)
+    if (tileKind === 'none') {
       this.drawFallbackGrid(ctx)
     }
     ctx.restore()
 
-    // 3. 道路網だけを浮かび上がらせ、背景の薄いノイズを完全黒へ落とす G2 向け輝度補正
-    enhanceRoadsForG2(ctx, MAP_CANVAS_WIDTH, MAP_CANVAS_HEIGHT)
+    // 3. 背景を完全黒（透過）へ落とし、道路網だけを G2 向けの中間輝度へ抽出する
+    if (tileKind !== 'none') {
+      enhanceRoadsForG2(ctx, MAP_CANVAS_WIDTH, MAP_CANVAS_HEIGHT, tileKind)
+    }
 
     // 4. ルートポリライン・次ターン強調・目的地ピンを高輝度で重畳描画
     ctx.save()
@@ -160,14 +175,14 @@ export class G2MapRenderer {
     return { png, hash: fnv1a32(png) }
   }
 
-  /** OSM ダークタイルまたは Google Static Maps 画像を描画し、未取得タイルは非同期読込を開始する。 */
+  /** OSM タイルまたは Google Static Maps 画像を描画し、未取得タイルは非同期読込を開始する。 */
   private drawBackgroundTiles(
     ctx: CanvasRenderingContext2D,
     fix: LatLng,
     centerWorld: { x: number; y: number },
     zoom: number,
     config: AppConfig,
-  ): boolean {
+  ): BackgroundTileKind {
     // Google Static Maps タイル利用が明示的に有効な場合
     if (
       resolveEffectiveMapProvider(config) === 'google' &&
@@ -185,7 +200,7 @@ export class G2MapRenderer {
         const dy = snapWorld.y - centerWorld.y
         const staticSize = GOOGLE_STATIC_TILE_SIZE
         ctx.drawImage(cached, dx - staticSize / 2, dy - staticSize / 2, staticSize, staticSize)
-        return true
+        return 'google-dark'
       }
       const url = buildGoogleStaticMapUrl(
         { lat: snapLat, lng: snapLng },
@@ -194,10 +209,10 @@ export class G2MapRenderer {
         config.googleMapsApiKey,
       )
       this.requestTile(key, url)
-      // Google Static Maps の読み込み待ち中は無料 OSM ダークタイルで繋ぐ
+      // Google Static Maps の読み込み待ち中は無料 OSM タイルで繋ぐ
     }
 
-    // OSM ベース CartoDB Dark Matter No Labels タイル（回転時の角欠けを防ぐため 3×3 範囲）
+    // 無料・API キー不要の OpenStreetMap Japan タイル（回転時の角欠けを防ぐため 3×3 範囲）
     const maxTile = Math.pow(2, zoom)
     const centerTileX = Math.floor(centerWorld.x / TILE_SIZE)
     const centerTileY = Math.floor(centerWorld.y / TILE_SIZE)
@@ -217,11 +232,11 @@ export class G2MapRenderer {
           ctx.drawImage(cached, drawX, drawY, TILE_SIZE, TILE_SIZE)
           drew = true
         } else {
-          this.requestTile(key, cartoDarkTileUrl(zoom, tx, ty))
+          this.requestTile(key, osmPrimaryTileUrl(zoom, tx, ty), osmFallbackTileUrl(zoom, tx, ty))
         }
       }
     }
-    return drew
+    return drew ? 'osm-bright' : 'none'
   }
 
   /** タイル未取得・オフライン時でも方向感覚がわかる控えめな補助グリッドを描く。 */
@@ -468,8 +483,8 @@ export class G2MapRenderer {
     ctx.restore()
   }
 
-  /** タイル画像を非同期取得して LRU キャッシュへ格納する。 */
-  private requestTile(key: string, url: string): void {
+  /** タイル画像を非同期取得して LRU キャッシュへ格納する（任意でフォールバック URL を試行）。 */
+  private requestTile(key: string, url: string, fallbackUrl?: string): void {
     if (this.inflightTiles.has(key) || this.failedTiles.has(key)) return
     this.inflightTiles.add(key)
 
@@ -482,6 +497,10 @@ export class G2MapRenderer {
     }
     img.onerror = () => {
       this.inflightTiles.delete(key)
+      if (fallbackUrl) {
+        this.requestTile(key, fallbackUrl)
+        return
+      }
       this.failedTiles.add(key)
     }
     img.src = url
@@ -497,28 +516,47 @@ export class G2MapRenderer {
 }
 
 /**
- * ダーク地図タイルのピクセル輝度を G2 Micro-LED 向けに最適化する。
+ * 地図タイルのピクセルを G2 Micro-LED 向けの黒背景＋道路網表現へ変換する。
  *
- * 背景の暗いグレー（建物・地面・水域）を完全黒（0）へ落とし、
- * 道路ピクセルだけを適度な中間輝度（64〜160）へ引き上げることで、
- * 上に重ねる白ルート線（255）と明確なコントラスト差を作る。
+ * - `osm-bright`: OSM / OSM-JP 標準のカラータイルから、白の細街路と黄〜橙の幹線・高速道路の
+ *   色だけを抽出し、背景・公園・川・建物・文字を完全黒（0＝透過）へ落とす。
+ * - `google-dark`: 黒背景＋灰道路の Google Static Maps スタイルから道路輝度のみを引き上げる。
+ *
+ * 上に重ねる白ルート線（255）とのコントラストを保つため、道路輝度は 85〜136 に抑える。
  */
 function enhanceRoadsForG2(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
+  tileKind: 'osm-bright' | 'google-dark',
 ): void {
   const imageData = ctx.getImageData(0, 0, width, height)
   const d = imageData.data
   for (let i = 0; i < d.length; i += 4) {
-    // BT.601 輝度計算
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]
+    const r = d[i]
+    const g = d[i + 1]
+    const b = d[i + 2]
     let out = 0
-    if (lum >= 26) {
-      // CartoDB Dark Matter の道路は輝度 30〜95 付近に集中するためガンマ補正で視認性を上げる
-      const normalized = Math.min(1, (lum - 24) / 70)
-      out = Math.round(52 + Math.pow(normalized, 0.75) * 108)
+
+    if (tileKind === 'osm-bright') {
+      // 幹線道路・高速道路（黄色・オレンジ系、または OSM 標準のピンク高速）をやや明るく、
+      // 一般細街路（純白に近いピクセル）を控えめな輝度で抽出する
+      const isMajorRoad = r >= 220 && g >= 135 && r - b >= 45 && g - b >= 20
+      const isHighway = r >= 215 && b >= 120 && r - g >= 50 && g <= 165
+      const isWhiteRoad = r >= 246 && g >= 246 && b >= 246
+      if (isMajorRoad || isHighway) {
+        out = 136
+      } else if (isWhiteRoad) {
+        out = 85
+      }
+    } else {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b
+      if (lum >= 26) {
+        const normalized = Math.min(1, (lum - 24) / 70)
+        out = Math.round(52 + Math.pow(normalized, 0.75) * 108)
+      }
     }
+
     d[i] = out
     d[i + 1] = out
     d[i + 2] = out

@@ -23,10 +23,7 @@
       "name": "network",
       "desc": "Connects to map/routing APIs (OpenStreetMap or Google Maps), Groq STT, and your configured AI backend (Muse or xangi).",
       "whitelist": [
-        "https://a.basemaps.cartocdn.com",
-        "https://b.basemaps.cartocdn.com",
-        "https://c.basemaps.cartocdn.com",
-        "https://d.basemaps.cartocdn.com",
+        "https://tile.openstreetmap.jp",
         "https://tile.openstreetmap.org",
         "https://routing.openstreetmap.de",
         "https://router.project-osrm.org",
