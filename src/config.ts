@@ -220,12 +220,28 @@ function pickEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
     : fallback
 }
 
-/** ブラウザ localStorage から設定を読み込む。 */
+/**
+ * `window.localStorage` を安全に取得する。
+ *
+ * 一部の WebView ではプロパティ参照だけで SecurityError が投げられるため、
+ * 参照自体を try / catch で保護し、使えない場合は null を返す。
+ */
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null
+    return window.localStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+/** ブラウザ localStorage から設定を読み込む（ストレージ不可・破損時は既定値）。 */
 export function loadConfig(): AppConfig {
   const base = createDefaultConfig()
-  if (typeof window === 'undefined' || !window.localStorage) return base
   try {
-    const raw = window.localStorage.getItem(CONFIG_STORAGE_KEY)
+    const storage = getSafeLocalStorage()
+    if (!storage) return base
+    const raw = storage.getItem(CONFIG_STORAGE_KEY)
     if (!raw) return base
     return mergeConfig(JSON.parse(raw), base)
   } catch {
@@ -233,14 +249,21 @@ export function loadConfig(): AppConfig {
   }
 }
 
-/** ブラウザ localStorage および任意で Even App Storage へ設定を保存する。 */
+/**
+ * ブラウザ localStorage および任意で Even App Storage へ設定を保存する。
+ *
+ * why: WebView の localStorage は容量・セキュリティ制約で例外になり得る。
+ * そこで失敗しても Even App Storage への保存を必ず実行し、例外は投げない。
+ */
 export async function saveConfig(
   config: AppConfig,
   evenStorage?: EvenStorageLike | null,
 ): Promise<void> {
   const serialized = JSON.stringify(config)
-  if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem(CONFIG_STORAGE_KEY, serialized)
+  try {
+    getSafeLocalStorage()?.setItem(CONFIG_STORAGE_KEY, serialized)
+  } catch (error) {
+    console.warn('window.localStorage への設定保存に失敗しました', error)
   }
   if (evenStorage) {
     try {
@@ -252,18 +275,25 @@ export async function saveConfig(
 }
 
 /**
- * 起動時に Even App 永続ストレージから設定を復元してブラウザ localStorage へ反映する。
+ * 起動時に Even App 永続ストレージから設定を復元する。
  *
- * Even App の WebView キャッシュが消去されてもホスト側 localStorage に設定が残るため、
- * 起動直後に必ず呼び出す。
+ * why: window.localStorage が無効な WebView でも設定を失わないよう、取得した raw を
+ * 直接マージして返す（localStorage への書き戻しは補助。失敗しても無視）。
+ * raw が空・JSON 破損の場合は `loadConfig()` にフォールバックする。
  */
 export async function hydrateConfigFromEvenStorage(
   evenStorage: EvenStorageLike,
 ): Promise<AppConfig> {
   try {
     const raw = await evenStorage.getLocalStorage(CONFIG_STORAGE_KEY)
-    if (raw && typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(CONFIG_STORAGE_KEY, raw)
+    if (typeof raw === 'string' && raw.trim()) {
+      const restored = mergeConfig(JSON.parse(raw), createDefaultConfig())
+      try {
+        getSafeLocalStorage()?.setItem(CONFIG_STORAGE_KEY, raw)
+      } catch {
+        // localStorage 不可でも restored を返すので無視してよい
+      }
+      return restored
     }
   } catch (error) {
     console.warn('Even App Storage からの設定復元に失敗しました', error)

@@ -7,9 +7,13 @@
  * ナビタブの HUD プレビューは G2 実機（576×288）と同じ 2:1 の黒枠に、実機座標の比率で
  * 各領域を配置する。設定タブの各カードには、API 未設定時に実際に使われる既定動作を表示する。
  *
+ * 設定タブの入力は変更のたびに自動保存（テキストは 300ms デバウンス）し、保存ボタン押し忘れや
+ * 他ボタン操作による入力消失を防ぐ。
+ *
  * 副作用: 指定ルート要素配下の DOM 構築とイベントリスナー登録を行う。
  */
 import { backendLabel, isBackendConfigured } from './config.ts'
+import type { CompassState } from './compass.ts'
 import { MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
 import { PhoneMapController } from './phone-map.ts'
@@ -49,7 +53,12 @@ export interface CompanionHandlers {
   onToggleVoiceRecording: () => Promise<void>
   onApplyNavIntent: (intent: NavIntent) => Promise<void>
   onClearChat: () => void
-  onSaveConfig: (next: AppConfig) => Promise<void>
+  /**
+   * 設定を保存して即反映する。`silent` は自動保存（ステータス文言を出さない）を表す。
+   */
+  onSaveConfig: (next: AppConfig, options?: { silent?: boolean }) => Promise<void>
+  /** 電子コンパスの許可取得・開始（iOS はボタン押下内で呼ぶ必要がある）。 */
+  onEnableCompass: () => Promise<void>
 }
 
 /** UI へ反映する現在状態スナップショット。 */
@@ -71,6 +80,8 @@ export interface CompanionViewState {
   g2Connected: boolean
   /** ブラウザ音声認識（Web Speech API）が使えるか。 */
   browserSpeechSupported: boolean
+  /** 電子コンパスの状態。徒歩かつ `needs-permission` のときだけ許可ボタンを出す。 */
+  compassState: CompassState
 }
 
 /** Companion UI の操作参照ハンドル。 */
@@ -153,6 +164,7 @@ export function mountCompanionUi(
             <button type="button" id="btn-orientation">向き切替</button>
             <button type="button" id="btn-zoom-in">ズーム +</button>
             <button type="button" id="btn-zoom-out">ズーム -</button>
+            <button type="button" id="btn-enable-compass" style="display:none;">コンパス許可</button>
             <button type="button" id="btn-sim">走行デモ</button>
             <button type="button" id="btn-open-talk">G2トーク画面</button>
             <button type="button" id="btn-stop-nav" class="danger">案内終了</button>
@@ -184,7 +196,12 @@ export function mountCompanionUi(
 
       <!-- 設定タブ -->
       <section id="panel-settings" class="panel">
-        <form id="settings-form">
+        <form id="settings-form" novalidate>
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <button type="submit" id="btn-save-settings" class="primary">設定を保存</button>
+            <span id="settings-save-feedback" class="hint" role="status" aria-live="polite"></span>
+          </div>
+          <p class="hint">入力内容は変更すると自動で保存・反映されます。</p>
           <div class="card">
             <div class="card-title">AI バックエンド設定 (xangi / Muse / カスタム)</div>
             <p id="effective-backend" class="effective-badge"></p>
@@ -199,7 +216,7 @@ export function mountCompanionUi(
 
             <div class="field">
               <label for="cfg-backend-url">チャット Endpoint URL</label>
-              <input id="cfg-backend-url" type="url" placeholder="https://.../v1/chat/completions" />
+              <input id="cfg-backend-url" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://.../v1/chat/completions" />
               <p class="hint" id="cfg-backend-hint"></p>
             </div>
 
@@ -254,7 +271,7 @@ export function mountCompanionUi(
             <div id="stt-bridge-group" style="display:none;">
               <div class="field">
                 <label for="cfg-bridge-stt-url">Bridge STT URL</label>
-                <input id="cfg-bridge-stt-url" type="url" placeholder="http://100.x.y.z:18888/api/devices/xangi-even-g2/stt" />
+                <input id="cfg-bridge-stt-url" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="http://100.x.y.z:18888/api/devices/xangi-even-g2/stt" />
               </div>
               <div class="field">
                 <label for="cfg-bridge-stt-token">Bridge Token</label>
@@ -327,6 +344,10 @@ export function mountCompanionUi(
   const simBtn = q<HTMLButtonElement>('#btn-sim')
   const btnOsm = q<HTMLButtonElement>('#btn-provider-osm')
   const btnGoogle = q<HTMLButtonElement>('#btn-provider-google')
+  const compassBtn = q<HTMLButtonElement>('#btn-enable-compass')
+  const saveFeedbackEl = q<HTMLSpanElement>('#settings-save-feedback')
+  /** 直近の電子コンパス状態（徒歩ボタン押下時に許可要求するか判断する）。 */
+  let latestCompassState: CompassState = 'idle'
 
   // 設定フォーム要素
   const settingsForm = q<HTMLFormElement>('#settings-form')
@@ -351,6 +372,8 @@ export function mountCompanionUi(
 
   // 設定フォーム編集中のドラフト（バックエンド切替時に各プロファイルの入力内容を保持するため）
   let draftConfig: AppConfig = structuredClone(initialConfig)
+  /** 最後に main から受け取った保存済み設定（フォーム外の項目を保つ土台）。 */
+  let latestConfig: AppConfig = initialConfig
   let editingPreset: BackendPreset = draftConfig.activeBackend
 
   // スマホ用インタラクティブ地図（長押しで目的地設定）
@@ -387,10 +410,16 @@ export function mountCompanionUi(
   root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.mode as TravelMode
-      if (mode) void handlers.onChangeTravelMode(mode)
+      if (!mode) return
+      // iOS の許可ダイアログはタップと同一イベント内で要求する必要がある（失敗しても切替は続行）
+      if (mode === 'walking' && latestCompassState === 'needs-permission') {
+        void handlers.onEnableCompass().catch(() => undefined)
+      }
+      void handlers.onChangeTravelMode(mode)
     })
   })
 
+  compassBtn.addEventListener('click', () => void handlers.onEnableCompass())
   btnOsm.addEventListener('click', () => void handlers.onChangeMapProvider('osm'))
   btnGoogle.addEventListener('click', () => void handlers.onChangeMapProvider('google'))
   q('#btn-orientation').addEventListener('click', () => handlers.onToggleOrientation())
@@ -428,12 +457,12 @@ export function mountCompanionUi(
     }
   }
 
-  const populateBackendInputs = (preset: BackendPreset) => {
+  const populateBackendInputs = (preset: BackendPreset, focused: Element | null = null) => {
     editingPreset = preset
     const p = draftConfig.backends[preset]
-    cfgBackendUrl.value = p.endpointUrl
-    cfgBackendKey.value = p.apiKey
-    cfgBackendModel.value = p.model
+    if (focused !== cfgBackendUrl) cfgBackendUrl.value = p.endpointUrl
+    if (focused !== cfgBackendKey) cfgBackendKey.value = p.apiKey
+    if (focused !== cfgBackendModel) cfgBackendModel.value = p.model
     cfgBackendInline.checked = p.inlineSystemContext
     if (preset === 'xangi') {
       cfgBackendHint.textContent =
@@ -453,39 +482,13 @@ export function mountCompanionUi(
     sttBridgeGroup.style.display = provider === 'bridge' || provider === 'auto' ? 'block' : 'none'
   }
 
-  cfgActiveBackend.addEventListener('change', () => {
+  /** 現在の入力欄の内容から保存対象の設定を組み立てる。 */
+  const collectSettings = (): AppConfig => {
     stashCurrentBackendInputs()
-    const nextPreset = cfgActiveBackend.value as BackendPreset
-    draftConfig.activeBackend = nextPreset
-    populateBackendInputs(nextPreset)
-  })
-
-  cfgSttProvider.addEventListener('change', () => {
-    syncSttVisibility(cfgSttProvider.value as SttProvider)
-  })
-
-  const syncSettingsForm = (config: AppConfig) => {
-    draftConfig = structuredClone(config)
-    cfgActiveBackend.value = config.activeBackend
-    populateBackendInputs(config.activeBackend)
-    cfgAutoNav.checked = config.autoStartNavigationFromTalk
-    cfgSttProvider.value = config.sttProvider
-    syncSttVisibility(config.sttProvider)
-    cfgGroqKey.value = config.groqApiKey
-    cfgGroqModel.value = config.groqSttModel
-    cfgBridgeSttUrl.value = config.bridgeSttUrl
-    cfgBridgeSttToken.value = config.bridgeSttToken
-    cfgMicSource.value = config.micSource
-    cfgMapProvider.value = config.mapProvider
-    cfgGoogleKey.value = config.googleMapsApiKey
-    cfgGoogleStatic.checked = config.useGoogleStaticMapTiles
-  }
-
-  settingsForm.addEventListener('submit', (e) => {
-    e.preventDefault()
-    stashCurrentBackendInputs()
-    const next: AppConfig = {
-      ...draftConfig,
+    // フォーム外の項目（移動手段・向き・ズーム）は他操作で変わるため、常に最新の保存済み設定を土台にする
+    return {
+      ...latestConfig,
+      backends: draftConfig.backends,
       activeBackend: cfgActiveBackend.value as BackendPreset,
       autoStartNavigationFromTalk: cfgAutoNav.checked,
       sttProvider: cfgSttProvider.value as SttProvider,
@@ -498,13 +501,106 @@ export function mountCompanionUi(
       googleMapsApiKey: cfgGoogleKey.value.trim(),
       useGoogleStaticMapTiles: cfgGoogleStatic.checked,
     }
-    void handlers.onSaveConfig(next)
+  }
+
+  /** 自動保存のデバウンスタイマー（保留中は syncSettingsForm が入力欄を上書きしない）。 */
+  let autosaveTimer: number | null = null
+  /** テキスト入力の自動保存待ち時間（ミリ秒）。1 文字ごとの保存・再描画を避けつつ即反映に近づける値。 */
+  const AUTOSAVE_DEBOUNCE_MS = 300
+
+  const formatClock = (): string => new Date().toLocaleTimeString('ja-JP', { hour12: false })
+
+  /** 保存を実行する。explicit のときは「保存しました」を、自動のときは「自動保存」を表示する。 */
+  const saveSettingsNow = async (explicit: boolean) => {
+    if (autosaveTimer !== null) {
+      window.clearTimeout(autosaveTimer)
+      autosaveTimer = null
+    }
+    const next = collectSettings()
+    try {
+      await handlers.onSaveConfig(next, { silent: !explicit })
+      saveFeedbackEl.textContent = explicit
+        ? `保存しました（${formatClock()}）`
+        : `自動保存しました（${formatClock()}）`
+    } catch (error) {
+      console.warn('設定の保存に失敗しました', error)
+      saveFeedbackEl.textContent = '保存に失敗しました'
+    }
+  }
+
+  const scheduleAutosave = () => {
+    if (autosaveTimer !== null) window.clearTimeout(autosaveTimer)
+    autosaveTimer = window.setTimeout(() => {
+      autosaveTimer = null
+      void saveSettingsNow(false)
+    }, AUTOSAVE_DEBOUNCE_MS)
+  }
+
+  cfgActiveBackend.addEventListener('change', () => {
+    stashCurrentBackendInputs()
+    const nextPreset = cfgActiveBackend.value as BackendPreset
+    draftConfig.activeBackend = nextPreset
+    populateBackendInputs(nextPreset)
+    void saveSettingsNow(false)
+  })
+
+  cfgSttProvider.addEventListener('change', () => {
+    syncSttVisibility(cfgSttProvider.value as SttProvider)
+  })
+
+  // 全入力欄の変更を自動保存へ配線する（select / checkbox は即時、テキスト系は入力中デバウンス）
+  settingsForm
+    .querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select')
+    .forEach((el) => {
+      if (el === cfgActiveBackend) return
+      el.addEventListener('change', () => void saveSettingsNow(false))
+      const isTextual = el instanceof HTMLInputElement && (el.type === 'text' || el.type === 'password')
+      if (isTextual) el.addEventListener('input', scheduleAutosave)
+    })
+
+  /**
+   * 保存済み設定を入力欄へ反映する。
+   *
+   * why: 徒歩/車ボタンなど他操作からも呼ばれるため、編集中の入力を旧値で消さないよう
+   * 自動保存が保留中の間と、フォーカス中の入力欄は上書きしない。
+   */
+  const syncSettingsForm = (config: AppConfig) => {
+    latestConfig = config
+    const focused = document.activeElement
+    // 自動保存待ちの間は、入力途中のテキストを旧値で消さない
+    const textLocked = autosaveTimer !== null
+    const setValue = (el: HTMLInputElement | HTMLSelectElement, value: string, isText = false) => {
+      if (el === focused || (isText && textLocked)) return
+      el.value = value
+    }
+    if (!textLocked) draftConfig = structuredClone(config)
+    else draftConfig = { ...structuredClone(config), backends: draftConfig.backends }
+    setValue(cfgActiveBackend, config.activeBackend)
+    if (!textLocked) populateBackendInputs(config.activeBackend, focused)
+    cfgAutoNav.checked = config.autoStartNavigationFromTalk
+    setValue(cfgSttProvider, config.sttProvider)
+    syncSttVisibility(config.sttProvider)
+    setValue(cfgGroqKey, config.groqApiKey, true)
+    setValue(cfgGroqModel, config.groqSttModel)
+    setValue(cfgBridgeSttUrl, config.bridgeSttUrl, true)
+    setValue(cfgBridgeSttToken, config.bridgeSttToken, true)
+    setValue(cfgMicSource, config.micSource)
+    setValue(cfgMapProvider, config.mapProvider)
+    setValue(cfgGoogleKey, config.googleMapsApiKey, true)
+    cfgGoogleStatic.checked = config.useGoogleStaticMapTiles
+  }
+
+  // 明示的な保存ボタン: デバウンスをフラッシュして即保存する
+  settingsForm.addEventListener('submit', (e) => {
+    e.preventDefault()
+    void saveSettingsNow(true)
   })
 
   syncSettingsForm(initialConfig)
 
   // ---- 状態反映 -------------------------------------------------------------
   const syncState = (state: CompanionViewState) => {
+    latestConfig = state.config
     statusPill.textContent = state.statusText
     statusPill.className = `status-pill ${state.statusLevel}`
 
@@ -528,6 +624,11 @@ export function mountCompanionUi(
     btnGoogle.classList.toggle('active-chip', state.config.mapProvider === 'google')
     simBtn.textContent = state.isSimulating ? 'デモ停止' : '走行デモ'
     simBtn.disabled = !state.route
+    latestCompassState = state.compassState
+    compassBtn.style.display =
+      state.config.travelMode === 'walking' && state.compassState === 'needs-permission'
+        ? ''
+        : 'none'
 
     if (state.route?.notice) {
       routeNotice.textContent = state.route.notice

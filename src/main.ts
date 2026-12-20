@@ -17,6 +17,7 @@ import {
   type EvenAppBridge,
   type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk'
+import { PhoneCompassController } from './compass.ts'
 import { mountCompanionUi, type CompanionUiHandle } from './companion-ui.ts'
 import {
   backendLabel,
@@ -145,6 +146,8 @@ async function bootstrap(): Promise<void> {
   let hasRealGpsFix = false
   let prevFixForHeading: GeoFix | null = null
   let headingDeg = 0
+  /** GPS が十分な速度で有効な進行方向を返している間は true（徒歩でもコンパスより GPS を優先する）。 */
+  let gpsHeadingTrusted = false
   let route: RoutePlan | null = null
   let progress: NavProgress | null = null
   let candidates: PlaceResult[] = []
@@ -163,6 +166,9 @@ async function bootstrap(): Promise<void> {
 
   const display = new G2DisplayController(bridge)
 
+  /** 歩行中に GPS 進行方向を電子コンパスより優先する速度しきい値（m/s）。約 5.4km/h で、ゆっくり歩く程度では GPS heading がふらつくため。 */
+  const GPS_HEADING_PRIORITY_SPEED_MPS = 1.5
+
   let renderScheduled = false
   const scheduleMapRender = () => {
     if (renderScheduled) return
@@ -174,6 +180,15 @@ async function bootstrap(): Promise<void> {
   }
 
   const mapRenderer = new G2MapRenderer(scheduleMapRender)
+
+  // 電子コンパス: 徒歩 + ヘディングアップ + GPS が低速/不明のときだけ方位へ反映する
+  const compass = new PhoneCompassController((deg) => {
+    if (config.travelMode !== 'walking' || config.orientation !== 'heading-up') return
+    if (gpsHeadingTrusted) return
+    headingDeg = deg
+    scheduleMapRender()
+  })
+  compass.startAutoIfPermitted()
 
   // ---- HUD テキスト組み立て --------------------------------------------------
   const clockLabel = (): string =>
@@ -329,6 +344,7 @@ async function bootstrap(): Promise<void> {
       isSimulating: simTimer !== null,
       g2Connected: Boolean(bridge),
       browserSpeechSupported: isBrowserSpeechSupported(),
+      compassState: compass.state,
     })
 
     // 地図フレーム描画（ブラウザプレビューでも常時描画する）
@@ -773,11 +789,32 @@ async function bootstrap(): Promise<void> {
       talkPageIndex = 0
       void refreshAllViews()
     },
-    onSaveConfig: async (next) => {
+    onEnableCompass: async () => {
+      await compass.requestPermissionAndStart()
+      await refreshAllViews()
+    },
+    onSaveConfig: async (next, options) => {
+      const prev = config
       config = next
       await saveConfig(config, bridge)
       ui?.syncSettingsForm(config)
-      setStatus('ok', '設定を保存しました')
+
+      // Google キーが入った場合は「キー未設定」エラーを残さない
+      if (statusText === 'Google APIキー未設定' && config.googleMapsApiKey.trim()) {
+        setStatus('ok', '設定を保存しました')
+      } else if (!options?.silent) {
+        setStatus('ok', '設定を保存しました')
+      }
+
+      // 地図プロバイダ/キーの実効値が変わったら、案内中ルートを新プロバイダで再計算する
+      const mapChanged =
+        resolveEffectiveMapProvider(prev) !== resolveEffectiveMapProvider(config) ||
+        (resolveEffectiveMapProvider(config) === 'google' &&
+          (prev.googleMapsApiKey !== config.googleMapsApiKey ||
+            prev.useGoogleStaticMapTiles !== config.useGoogleStaticMapTiles))
+      if (mapChanged && route) {
+        void rerouteCurrentDestination()
+      }
       await refreshAllViews()
     },
   })
@@ -979,14 +1016,26 @@ async function bootstrap(): Promise<void> {
       timestamp: Date.now(),
     }
 
-    // 進行方向は有効な GPS heading を優先し、無ければ 3m 以上動いた軌跡から算出する
-    if (
-      typeof updated.heading === 'number' &&
-      Number.isFinite(updated.heading) &&
-      updated.heading >= 0 &&
+    // 進行方向は有効な GPS heading を優先し、無ければ 3m 以上動いた軌跡から算出する。
+    // 徒歩で低速・停止中かつコンパス稼働中は、GPS の不安定な方位でコンパスを上書きしない
+    const hasValidGpsHeading =
+      typeof updated.heading === 'number' && Number.isFinite(updated.heading) && updated.heading >= 0
+    gpsHeadingTrusted =
+      hasValidGpsHeading &&
+      typeof updated.speed === 'number' &&
+      updated.speed >= GPS_HEADING_PRIORITY_SPEED_MPS
+    const compassOwnsHeading =
+      config.travelMode === 'walking' &&
+      config.orientation === 'heading-up' &&
+      compass.state === 'active' &&
+      !gpsHeadingTrusted
+    if (compassOwnsHeading) {
+      // 方位はコンパスのコールバックが更新する
+    } else if (
+      hasValidGpsHeading &&
       (updated.speed === undefined || updated.speed >= 0.4)
     ) {
-      headingDeg = updated.heading
+      headingDeg = updated.heading as number
     } else if (prevFixForHeading && distanceMeters(prevFixForHeading, updated) >= 3) {
       headingDeg = bearingDegrees(prevFixForHeading, updated)
     }

@@ -4,11 +4,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  CONFIG_STORAGE_KEY,
   createDefaultConfig,
+  hydrateConfigFromEvenStorage,
   isBackendConfigured,
   mergeConfig,
   nextTravelMode,
   normalizeChatEndpointUrl,
+  saveConfig,
 } from '../src/config.ts'
 
 test('createDefaultConfig uses OSM map and auto STT by default', () => {
@@ -79,4 +82,53 @@ test('isBackendConfigured is true for xangi / Muse once a URL is set', () => {
   const cfg = createDefaultConfig({ VITE_XANGI_CHAT_URL: 'https://host/v1/chat/completions' })
   assert.equal(isBackendConfigured(cfg), true)
   assert.equal(isBackendConfigured({ ...cfg, activeBackend: 'muse' }), false)
+})
+
+/** window.localStorage へのアクセスが SecurityError になる WebView を再現する。 */
+function withThrowingLocalStorage<T>(run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      get localStorage(): never {
+        throw new Error('SecurityError')
+      },
+    },
+  })
+  return run().finally(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else delete (globalThis as { window?: unknown }).window
+  })
+}
+
+test('saveConfig / hydrateConfigFromEvenStorage work when window.localStorage throws', async () => {
+  const store = new Map<string, string>()
+  const evenStorage = {
+    getLocalStorage: async (key: string) => store.get(key) ?? '',
+    setLocalStorage: async (key: string, value: string) => {
+      store.set(key, value)
+      return true
+    },
+  }
+  const cfg = createDefaultConfig({})
+  cfg.groqApiKey = 'gsk_test'
+  cfg.googleMapsApiKey = 'AIza_test'
+  cfg.backends.xangi.endpointUrl = 'https://xangi.local/v1/chat/completions'
+  cfg.backends.muse.endpointUrl = 'https://muse.local/v1/chat/completions'
+
+  await withThrowingLocalStorage(async () => {
+    await saveConfig(cfg, evenStorage)
+    assert.ok(store.has(CONFIG_STORAGE_KEY))
+    const restored = await hydrateConfigFromEvenStorage(evenStorage)
+    assert.equal(restored.groqApiKey, 'gsk_test')
+    assert.equal(restored.googleMapsApiKey, 'AIza_test')
+    assert.equal(restored.backends.xangi.endpointUrl, 'https://xangi.local/v1/chat/completions')
+    assert.equal(restored.backends.muse.endpointUrl, 'https://muse.local/v1/chat/completions')
+  })
+})
+
+test('hydrateConfigFromEvenStorage falls back to defaults on empty or corrupt data', async () => {
+  const corrupt = { getLocalStorage: async () => '{not json', setLocalStorage: async () => true }
+  const restored = await hydrateConfigFromEvenStorage(corrupt)
+  assert.equal(restored.mapProvider, 'osm')
 })
