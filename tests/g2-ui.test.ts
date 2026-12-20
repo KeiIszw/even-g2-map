@@ -11,10 +11,13 @@ import { validateEvenHubPageContainer } from '@evenrealities/even_hub_sdk'
 import {
   buildMapPagePayload,
   buildModeSelectPagePayload,
+  buildRouteSelectPagePayload,
   buildTalkPagePayload,
+  formatRouteOptionLabel,
   G2_MENU_ID,
   MODE_SELECT_ORDER,
 } from '../src/g2-ui.ts'
+import type { RoutePlan } from '../src/types.ts'
 
 /** 2 つの矩形が 1px 以上重なるか。 */
 function overlaps(
@@ -89,7 +92,21 @@ test('talk page container passes Even Hub SDK validation', () => {
 
 test('map and talk menus collapse the four travel modes into one 移動方法 item', () => {
   const mapItems = mapPayload().menuObject.menuItems?.map((m) => m.itemName)
-  assert.deepEqual(mapItems, ['トーク画面', '移動方法', '地図切替', '向き切替', '案内終了'])
+  assert.deepEqual(mapItems, [
+    'トーク画面',
+    '移動方法',
+    'ルート一覧',
+    '高速 切替',
+    '有料 切替',
+    '地図切替',
+    '向き切替',
+    '案内終了',
+  ])
+  assert.deepEqual(validateEvenHubPageContainer(mapPayload()), { valid: true })
+  // 全ラベルが UTF-8 32B 以内
+  for (const name of mapItems ?? []) {
+    assert.ok(new TextEncoder().encode(name).length <= 32, `too long: ${name}`)
+  }
 
   const talk = buildTalkPagePayload({ header: 'h', body: 'b', footer: 'f' })
   const talkItems = talk.menuObject.menuItems?.map((m) => m.itemName)
@@ -114,4 +131,81 @@ test('mode select page passes SDK validation with 4 items and marks the current 
     payload.menuObject.menuItems?.map((m) => [m.itemID, m.itemName]),
     [[G2_MENU_ID.BACK_FROM_MODE, '戻る']],
   )
+})
+
+/** テスト用の候補ルートを作る。 */
+function sampleRoute(overrides: Partial<RoutePlan>): RoutePlan {
+  const dest = {
+    name: '横浜駅',
+    address: '',
+    location: { lat: 35.466, lng: 139.622 },
+    provider: 'osm' as const,
+  }
+  return {
+    provider: 'osm',
+    mode: 'driving',
+    origin: { lat: 35.68, lng: 139.76 },
+    destination: dest,
+    distanceMeters: 41_900,
+    durationSeconds: 43 * 60,
+    polyline: [],
+    steps: [],
+    ...overrides,
+  }
+}
+
+test('formatRouteOptionLabel renders duration, distance, tags and summary', () => {
+  const highway = sampleRoute({ hasHighway: true, hasToll: true, summary: '首都高速' })
+  assert.equal(formatRouteOptionLabel(highway, 0, true), '● 1: 43分 41.9km [高速/有料] 首都高速')
+  const local = sampleRoute({ distanceMeters: 36_000, durationSeconds: 39 * 60, summary: '環状線' })
+  assert.equal(formatRouteOptionLabel(local, 1, false), '2: 39分 36.0km 環状線')
+  const long = sampleRoute({ durationSeconds: 65 * 60, distanceMeters: 80_000 })
+  assert.equal(formatRouteOptionLabel(long, 2, false), '3: 1時間5分 80.0km')
+})
+
+test('route select page passes SDK validation with multiple routes and with none', () => {
+  const routes = [
+    sampleRoute({ hasHighway: true, summary: '首都高速' }),
+    sampleRoute({ summary: '環状線' }),
+  ]
+  const payload = buildRouteSelectPagePayload(routes, 0, { avoidHighways: false, avoidTolls: true })
+  assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
+  assert.equal(payload.containerTotalNum, 2)
+  assert.equal(payload.textObject[0].containerID, 30)
+  assert.equal(payload.textObject[0].content, 'ルート候補 (高速:あり 有料:なし)')
+  assert.equal(payload.listObject[0].containerID, 31)
+  assert.equal(payload.listObject[0].isEventCapture, 1)
+  assert.equal(payload.listObject[0].itemContainer?.itemCount, 2)
+  assert.match(payload.listObject[0].itemContainer?.itemName?.[0] ?? '', /^● 1:/)
+  assert.deepEqual(
+    payload.menuObject.menuItems?.map((m) => m.itemName),
+    ['戻る', '高速 切替', '有料 切替'],
+  )
+
+  const empty = buildRouteSelectPagePayload([], 0, { avoidHighways: false, avoidTolls: false })
+  assert.deepEqual(validateEvenHubPageContainer(empty), { valid: true })
+  assert.equal(empty.textObject[0].content, 'ルート候補なし')
+  assert.deepEqual(empty.listObject[0].itemContainer?.itemName, ['目的地を設定してください'])
+
+  // 6 件以上でも一覧は 5 件まで
+  const many = Array.from({ length: 7 }, () => sampleRoute({}))
+  const capped = buildRouteSelectPagePayload(many, 0, { avoidHighways: false, avoidTolls: false })
+  assert.equal(capped.listObject[0].itemContainer?.itemCount, 5)
+})
+
+test('talk page in confirming mode puts 送信する / 破棄する first and passes validation', () => {
+  const texts = { header: '12:00 確認 [AI]', body: '認識結果の確認', footer: 'タップ:送信' }
+  const confirming = buildTalkPagePayload(texts, true)
+  assert.deepEqual(validateEvenHubPageContainer(confirming), { valid: true })
+  const items = confirming.menuObject.menuItems ?? []
+  assert.deepEqual(
+    items.slice(0, 2).map((m) => [m.itemID, m.itemName]),
+    [
+      [G2_MENU_ID.CONFIRM_SEND, '送信する'],
+      [G2_MENU_ID.DISCARD_TRANSCRIPT, '破棄する'],
+    ],
+  )
+  // 通常時は確認項目を出さない
+  const normal = buildTalkPagePayload(texts)
+  assert.equal(normal.menuObject.menuItems?.some((m) => m.itemName === '送信する'), false)
 })

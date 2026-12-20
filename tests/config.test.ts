@@ -132,3 +132,18 @@ test('hydrateConfigFromEvenStorage falls back to defaults on empty or corrupt da
   const restored = await hydrateConfigFromEvenStorage(corrupt)
   assert.equal(restored.mapProvider, 'osm')
 })
+
+test('avoidHighways / avoidTolls default to false and merge from saved values', () => {
+  const cfg = createDefaultConfig({})
+  assert.equal(cfg.avoidHighways, false)
+  assert.equal(cfg.avoidTolls, false)
+
+  const merged = mergeConfig({ avoidHighways: true, avoidTolls: true })
+  assert.equal(merged.avoidHighways, true)
+  assert.equal(merged.avoidTolls, true)
+
+  // 保存値が欠落・不正な型のときは既定値（高速・有料あり）へ戻す
+  const invalid = mergeConfig({ avoidHighways: 'yes', avoidTolls: 1 })
+  assert.equal(invalid.avoidHighways, false)
+  assert.equal(invalid.avoidTolls, false)
+})

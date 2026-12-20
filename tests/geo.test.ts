@@ -39,6 +39,46 @@ test('decodePolyline decodes Google reference example', () => {
   assert.ok(Math.abs(pts[2].lng - -126.453) < 1e-4)
 })
 
+/** テスト用: 座標列を任意精度の Encoded Polyline 文字列へエンコードする（Valhalla の polyline6 再現用）。 */
+function encodePolyline(points: Array<{ lat: number; lng: number }>, precision: number): string {
+  const encodeValue = (value: number): string => {
+    let v = value < 0 ? ~(value << 1) : value << 1
+    let out = ''
+    while (v >= 0x20) {
+      out += String.fromCharCode((0x20 | (v & 0x1f)) + 63)
+      v >>= 5
+    }
+    return out + String.fromCharCode(v + 63)
+  }
+  let prevLat = 0
+  let prevLng = 0
+  let result = ''
+  for (const p of points) {
+    const lat = Math.round(p.lat * precision)
+    const lng = Math.round(p.lng * precision)
+    result += encodeValue(lat - prevLat) + encodeValue(lng - prevLng)
+    prevLat = lat
+    prevLng = lng
+  }
+  return result
+}
+
+test('decodePolyline supports polyline6 (precision 1e6) used by Valhalla', () => {
+  const original = [
+    { lat: 35.681236, lng: 139.767125 },
+    { lat: 35.690921, lng: 139.700258 },
+  ]
+  const decoded = decodePolyline(encodePolyline(original, 1e6), 1e6)
+  assert.equal(decoded.length, 2)
+  for (let i = 0; i < original.length; i += 1) {
+    assert.ok(Math.abs(decoded[i].lat - original[i].lat) < 1e-7)
+    assert.ok(Math.abs(decoded[i].lng - original[i].lng) < 1e-7)
+  }
+  // 精度を取り違えると座標が 10 倍ずれる（既定 1e5 で polyline6 を読んだ場合）
+  const wrong = decodePolyline(encodePolyline(original, 1e6))
+  assert.ok(Math.abs(wrong[0].lat - original[0].lat * 10) < 1e-4)
+})
+
 test('latLngToWorldPixel maps equator/prime meridian to center of world', () => {
   const pt = latLngToWorldPixel({ lat: 0, lng: 0 }, 0)
   assert.equal(pt.x, 128)

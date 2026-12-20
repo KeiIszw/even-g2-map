@@ -133,3 +133,40 @@ test('parseDefaultNavFallback ignores questions, greetings and long chatter', ()
     undefined,
   )
 })
+
+test('parseDirectVoiceCommand extracts highway/toll preferences without polluting the destination', () => {
+  assert.deepEqual(parseDirectVoiceCommand('高速なしで横浜駅まで車で行きたい'), {
+    action: 'navigate',
+    destination: '横浜駅',
+    mode: 'driving',
+    avoidHighways: true,
+  })
+  assert.deepEqual(parseDirectVoiceCommand('有料道路を使わずに箱根まで車で行きたい'), {
+    action: 'navigate',
+    destination: '箱根',
+    mode: 'driving',
+    avoidTolls: true,
+  })
+  assert.deepEqual(parseDirectVoiceCommand('高速ありで横浜駅まで車で行きたい'), {
+    action: 'navigate',
+    destination: '横浜駅',
+    mode: 'driving',
+    avoidHighways: false,
+  })
+  // 指定が無ければフィールド自体を付けない（設定を変えない）
+  const plain = parseDirectVoiceCommand('東京駅まで車で行きたい')
+  assert.equal(plain && 'avoidHighways' in plain, false)
+})
+
+test('parseNavIntentFromReply keeps avoidHighways / avoidTolls from NAV_JSON', () => {
+  const parsed = parseNavIntentFromReply(
+    '了解です。\n[NAV_JSON]{"action":"navigate","destination":"横浜駅","mode":"driving","avoidHighways":true,"avoidTolls":false}[/NAV_JSON]',
+  )
+  assert.deepEqual(parsed.navIntent, {
+    action: 'navigate',
+    destination: '横浜駅',
+    mode: 'driving',
+    avoidHighways: true,
+    avoidTolls: false,
+  })
+})

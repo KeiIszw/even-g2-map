@@ -7,6 +7,11 @@
  * ナビタブの HUD プレビューは G2 実機（576×288）と同じ 2:1 の黒枠に、実機座標の比率で
  * 各領域を配置する。設定タブの各カードには、API 未設定時に実際に使われる既定動作を表示する。
  *
+ * 追加機能:
+ * - トークタブの「文字起こし確認カード」: 認識結果を編集して「送信する / 破棄する」を選ぶ。
+ * - ナビタブの「高速/有料」チップと「ルート候補（文字一覧）」カード: 候補ルートを文字で
+ *   一覧し、タップで即切替する（G2 のルート一覧画面と同じ文字列を使う）。
+ *
  * 設定タブの入力は変更のたびに自動保存（テキストは 300ms デバウンス）し、保存ボタン押し忘れや
  * 他ボタン操作による入力消失を防ぐ。
  *
@@ -14,7 +19,7 @@
  */
 import { backendLabel, isBackendConfigured } from './config.ts'
 import type { CompassState } from './compass.ts'
-import { MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
+import { formatRouteOptionLabel, MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
 import { PhoneMapController } from './phone-map.ts'
 import { effectiveSttLabel, resolveEffectiveSttProvider, type EffectiveSttProvider } from './stt.ts'
@@ -50,6 +55,16 @@ export interface CompanionHandlers {
   onOpenTalkOnG2: () => void
   onBackToMapOnG2: () => void
   onSendTalkText: (text: string) => Promise<void>
+  /** 文字起こし確認カードの「送信する」。引数はスマホ側で編集された最終テキスト。 */
+  onConfirmTranscript: (text: string) => Promise<void>
+  /** 文字起こし確認カードの「破棄する」。 */
+  onDiscardTranscript: () => void
+  /** 高速道路の回避あり/なしを切り替える。 */
+  onToggleAvoidHighways: () => Promise<void>
+  /** 有料道路の回避あり/なしを切り替える。 */
+  onToggleAvoidTolls: () => Promise<void>
+  /** 候補ルート一覧から index のルートを選択する。 */
+  onSelectRoute: (index: number) => void
   onToggleVoiceRecording: () => Promise<void>
   onApplyNavIntent: (intent: NavIntent) => Promise<void>
   onClearChat: () => void
@@ -74,6 +89,12 @@ export interface CompanionViewState {
   hasRealGpsFix: boolean
   candidates: PlaceResult[]
   route: RoutePlan | null
+  /** 取得済みの全候補ルート（先頭が推奨）。 */
+  routeCandidates: readonly RoutePlan[]
+  /** `routeCandidates` のうち選択中の index。 */
+  selectedRouteIndex: number
+  /** 確認待ちの文字起こし結果。空文字なら確認カードを隠す。 */
+  pendingTranscript: string
   chatHistory: ChatMessage[]
   isRecording: boolean
   isSimulating: boolean
@@ -150,6 +171,12 @@ export function mountCompanionUi(
           <div id="route-notice" class="notice-box" style="display:none;"></div>
         </div>
 
+        <div id="route-list-card" class="card" style="display:none;">
+          <div class="card-title">ルート候補（文字一覧）</div>
+          <p class="hint">タップでそのルートに切り替えます（G2 のルート一覧と連動）</p>
+          <div id="route-list" class="candidate-list"></div>
+        </div>
+
         <div class="card">
           <div class="card-title">移動手段・地図コントロール</div>
           <div class="mode-grid">
@@ -158,6 +185,11 @@ export function mountCompanionUi(
             <button type="button" data-mode="cycling">自転車</button>
             <button type="button" data-mode="transit">公共交通</button>
           </div>
+          <div class="row-wrap" style="margin-top:8px;">
+            <button type="button" id="btn-toggle-highway" title="車ルートで高速道路を使うか">高速: あり</button>
+            <button type="button" id="btn-toggle-toll" title="車ルートで有料道路を使うか">有料: あり</button>
+          </div>
+          <p id="road-option-hint" class="hint" style="display:none;">高速・有料の指定は車モードのルートにのみ反映されます。</p>
           <div class="row-wrap" style="margin-top:8px;">
             <button type="button" id="btn-provider-osm">OSM (既定)</button>
             <button type="button" id="btn-provider-google">Google Maps</button>
@@ -182,6 +214,14 @@ export function mountCompanionUi(
               <button type="button" id="btn-clear-chat">クリア</button>
             </div>
           </div>
+          <div id="transcript-confirm-card" class="notice-box" style="display:none;">
+            <div class="card-title" style="margin-bottom:6px;">認識結果の確認</div>
+            <textarea id="pending-transcript-input" rows="3" style="width:100%;" aria-label="認識結果（編集できます）"></textarea>
+            <div class="row-wrap" style="margin-top:8px;">
+              <button type="button" id="btn-transcript-send" class="primary">送信する</button>
+              <button type="button" id="btn-transcript-discard" class="danger">破棄する</button>
+            </div>
+          </div>
           <div id="chat-log" class="chat-log"></div>
           <form id="talk-form" class="row">
             <input id="talk-input" type="text" placeholder="例: 新宿駅まで電車で行きたい / 近くの美味しいカフェは？" />
@@ -190,7 +230,7 @@ export function mountCompanionUi(
           <div class="row-wrap" style="margin-top:8px;">
             <button type="button" id="btn-voice-rec" class="primary">音声録音を開始</button>
           </div>
-          <p class="hint">G2 実機では長押しで録音→離すと Groq STT で文字起こしし、設定済みバックエンド（xangi / Muse 等）へ送信します。</p>
+          <p class="hint">G2 実機では長押しで録音→離すと文字起こしし、認識結果を確認して「送信」か「破棄」を選べます（タップ:送信 / ダブルタップ:破棄）。</p>
         </div>
       </section>
 
@@ -306,6 +346,15 @@ export function mountCompanionUi(
             </div>
 
             <label class="checkbox-row">
+              <input id="cfg-avoid-highways" type="checkbox" />
+              <span>高速道路を使わない（車ルート）</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg-avoid-tolls" type="checkbox" />
+              <span>有料道路を使わない（車ルート）</span>
+            </label>
+
+            <label class="checkbox-row">
               <input id="cfg-google-static" type="checkbox" />
               <span>背景道路タイルにも Google Static Maps を使用（OFF なら無料 OSM ダークタイルで節約）</span>
             </label>
@@ -345,6 +394,15 @@ export function mountCompanionUi(
   const btnOsm = q<HTMLButtonElement>('#btn-provider-osm')
   const btnGoogle = q<HTMLButtonElement>('#btn-provider-google')
   const compassBtn = q<HTMLButtonElement>('#btn-enable-compass')
+  const btnToggleHighway = q<HTMLButtonElement>('#btn-toggle-highway')
+  const btnToggleToll = q<HTMLButtonElement>('#btn-toggle-toll')
+  const roadOptionHint = q<HTMLParagraphElement>('#road-option-hint')
+  const routeListCard = q<HTMLDivElement>('#route-list-card')
+  const routeListEl = q<HTMLDivElement>('#route-list')
+  const transcriptCard = q<HTMLDivElement>('#transcript-confirm-card')
+  const pendingTranscriptInput = q<HTMLTextAreaElement>('#pending-transcript-input')
+  /** 確認カードの textarea へ最後に反映した認識結果（編集中の入力を上書きしない判定に使う）。 */
+  let lastSyncedPendingTranscript = ''
   const saveFeedbackEl = q<HTMLSpanElement>('#settings-save-feedback')
   /** 直近の電子コンパス状態（徒歩ボタン押下時に許可要求するか判断する）。 */
   let latestCompassState: CompassState = 'idle'
@@ -369,6 +427,8 @@ export function mountCompanionUi(
   const cfgMapProvider = q<HTMLSelectElement>('#cfg-map-provider')
   const cfgGoogleKey = q<HTMLInputElement>('#cfg-google-key')
   const cfgGoogleStatic = q<HTMLInputElement>('#cfg-google-static')
+  const cfgAvoidHighways = q<HTMLInputElement>('#cfg-avoid-highways')
+  const cfgAvoidTolls = q<HTMLInputElement>('#cfg-avoid-tolls')
 
   // 設定フォーム編集中のドラフト（バックエンド切替時に各プロファイルの入力内容を保持するため）
   let draftConfig: AppConfig = structuredClone(initialConfig)
@@ -431,6 +491,8 @@ export function mountCompanionUi(
     setActiveTab('talk')
   })
   q('#btn-stop-nav').addEventListener('click', () => handlers.onStopNavigation())
+  btnToggleHighway.addEventListener('click', () => void handlers.onToggleAvoidHighways())
+  btnToggleToll.addEventListener('click', () => void handlers.onToggleAvoidTolls())
 
   // ---- トークタブ配線 -------------------------------------------------------
   talkForm.addEventListener('submit', (e) => {
@@ -440,6 +502,10 @@ export function mountCompanionUi(
     talkInput.value = ''
     void handlers.onSendTalkText(text)
   })
+  q('#btn-transcript-send').addEventListener('click', () => {
+    void handlers.onConfirmTranscript(pendingTranscriptInput.value)
+  })
+  q('#btn-transcript-discard').addEventListener('click', () => handlers.onDiscardTranscript())
   voiceRecBtn.addEventListener('click', () => void handlers.onToggleVoiceRecording())
   q('#btn-talk-to-map').addEventListener('click', () => {
     handlers.onBackToMapOnG2()
@@ -500,6 +566,8 @@ export function mountCompanionUi(
       mapProvider: cfgMapProvider.value as MapProvider,
       googleMapsApiKey: cfgGoogleKey.value.trim(),
       useGoogleStaticMapTiles: cfgGoogleStatic.checked,
+      avoidHighways: cfgAvoidHighways.checked,
+      avoidTolls: cfgAvoidTolls.checked,
     }
   }
 
@@ -588,6 +656,8 @@ export function mountCompanionUi(
     setValue(cfgMapProvider, config.mapProvider)
     setValue(cfgGoogleKey, config.googleMapsApiKey, true)
     cfgGoogleStatic.checked = config.useGoogleStaticMapTiles
+    cfgAvoidHighways.checked = config.avoidHighways
+    cfgAvoidTolls.checked = config.avoidTolls
   }
 
   // 明示的な保存ボタン: デバウンスをフラッシュして即保存する
@@ -629,6 +699,43 @@ export function mountCompanionUi(
       state.config.travelMode === 'walking' && state.compassState === 'needs-permission'
         ? ''
         : 'none'
+
+    // 高速/有料チップ: 「なし」を避ける設定として強調する。車以外では効かない旨を注記する
+    const { avoidHighways, avoidTolls } = state.config
+    btnToggleHighway.textContent = `高速: ${avoidHighways ? 'なし' : 'あり'}`
+    btnToggleToll.textContent = `有料: ${avoidTolls ? 'なし' : 'あり'}`
+    btnToggleHighway.classList.toggle('active-chip', avoidHighways)
+    btnToggleToll.classList.toggle('active-chip', avoidTolls)
+    roadOptionHint.style.display = state.config.travelMode === 'driving' ? 'none' : 'block'
+
+    // ルート候補の文字一覧（1 件以上あるときだけカードを出す）
+    routeListEl.innerHTML = ''
+    routeListCard.style.display = state.routeCandidates.length > 0 ? '' : 'none'
+    state.routeCandidates.forEach((plan, index) => {
+      const selected = index === state.selectedRouteIndex
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = `candidate-item${selected ? ' active-chip' : ''}`
+      btn.setAttribute('aria-pressed', String(selected))
+      btn.textContent = formatRouteOptionLabel(plan, index, selected)
+      btn.addEventListener('click', () => handlers.onSelectRoute(index))
+      routeListEl.appendChild(btn)
+    })
+
+    // 文字起こし確認カード: 入力中（フォーカス中）の編集内容は新しい認識結果で上書きしない
+    const hasPending = state.pendingTranscript.length > 0
+    transcriptCard.style.display = hasPending ? 'block' : 'none'
+    if (hasPending) {
+      const isNewResult = state.pendingTranscript !== lastSyncedPendingTranscript
+      if (isNewResult && document.activeElement !== pendingTranscriptInput) {
+        pendingTranscriptInput.value = state.pendingTranscript
+        lastSyncedPendingTranscript = state.pendingTranscript
+        transcriptCard.scrollIntoView?.({ block: 'nearest' })
+      }
+    } else {
+      lastSyncedPendingTranscript = ''
+      pendingTranscriptInput.value = ''
+    }
 
     if (state.route?.notice) {
       routeNotice.textContent = state.route.notice

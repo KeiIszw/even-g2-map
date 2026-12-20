@@ -14,6 +14,7 @@ import type {
   LatLng,
   ManeuverType,
   PlaceResult,
+  RouteOptions,
   RoutePlan,
   RouteStep,
   TransitDetails,
@@ -111,22 +112,27 @@ export async function searchPlacesGoogle(
 }
 
 /**
- * Google Routes API v2 でルート（車・徒歩・自転車・公共交通機関）を検索する。
+ * Google Routes API v2 で候補ルート（車・徒歩・自転車・公共交通機関）を検索する。
+ *
+ * 代替ルート（`computeAlternativeRoutes`）を要求し、車モードのときだけ高速・有料の
+ * 回避指定（`routeModifiers`）を付ける。他モードでは API が拒否するため送らない。
  *
  * @param origin 出発地座標
  * @param destination 目的地
  * @param mode 移動手段
+ * @param options 高速・有料道路の回避指定（車モードのみ有効）
  * @param apiKey Google Maps API キー
  * @param fetchImpl テスト差し替え用 fetch
- * @returns 統一フォーマットのルート計画
+ * @returns 候補ルート（先頭が推奨ルート）
  */
-export async function computeRouteGoogle(
+export async function computeRoutesGoogle(
   origin: LatLng,
   destination: PlaceResult,
   mode: TravelMode,
+  options: RouteOptions,
   apiKey: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<RoutePlan> {
+): Promise<RoutePlan[]> {
   const key = apiKey.trim()
   if (!key) {
     throw new Error('Google Maps API キーが未設定です。')
@@ -148,11 +154,17 @@ export async function computeRouteGoogle(
     travelMode: googleMode,
     languageCode: 'ja',
     units: 'METRIC',
+    computeAlternativeRoutes: true,
   }
 
-  // DRIVE 時は交通状況を考慮したルーティングを有効化（TRANSIT/WALK/BICYCLE では指定不可）
+  // DRIVE 時は交通状況を考慮したルーティングを有効化（TRANSIT/WALK/BICYCLE では指定不可）。
+  // routeModifiers の回避指定も DRIVE 系のみ有効なため同じ条件で付ける。
   if (googleMode === 'DRIVE') {
     body.routingPreference = 'TRAFFIC_AWARE'
+    body.routeModifiers = {
+      avoidHighways: options.avoidHighways,
+      avoidTolls: options.avoidTolls,
+    }
   }
 
   const fieldMask = [
@@ -166,6 +178,8 @@ export async function computeRouteGoogle(
     'routes.legs.steps.endLocation',
     'routes.legs.steps.polyline.encodedPolyline',
     'routes.legs.steps.transitDetails',
+    'routes.description',
+    'routes.travelAdvisory.tollInfo',
   ].join(',')
 
   const res = await fetchImpl(GOOGLE_ROUTES_COMPUTE_URL, {
@@ -184,7 +198,26 @@ export async function computeRouteGoogle(
   }
 
   const data = (await res.json()) as GoogleRoutesResponse
-  return parseGoogleRoutesResponse(data, origin, destination, mode)
+  return parseGoogleRoutesResponseList(data, origin, destination, mode)
+}
+
+/** 先頭（推奨）ルート 1 件だけを返す互換ラッパー。回避オプションは指定なし。 */
+export async function computeRouteGoogle(
+  origin: LatLng,
+  destination: PlaceResult,
+  mode: TravelMode,
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RoutePlan> {
+  const plans = await computeRoutesGoogle(
+    origin,
+    destination,
+    mode,
+    { avoidHighways: false, avoidTolls: false },
+    apiKey,
+    fetchImpl,
+  )
+  return plans[0]!
 }
 
 /**
@@ -197,10 +230,30 @@ export function parseGoogleRoutesResponse(
   destination: PlaceResult,
   mode: TravelMode,
 ): RoutePlan {
-  const route = response.routes?.[0]
-  if (!route) {
+  const plans = parseGoogleRoutesResponseList(response, origin, destination, mode)
+  if (plans.length === 0) {
     throw new Error('Google Maps でルートが見つかりませんでした。')
   }
+  return plans[0]!
+}
+
+/** `response.routes` 全件を `RoutePlan[]` へ変換する（0 件なら空配列）。 */
+export function parseGoogleRoutesResponseList(
+  response: GoogleRoutesResponse,
+  origin: LatLng,
+  destination: PlaceResult,
+  mode: TravelMode,
+): RoutePlan[] {
+  return (response.routes ?? []).map((route) => convertGoogleRoute(route, origin, destination, mode))
+}
+
+/** Google の 1 ルートを `RoutePlan` へ変換する。 */
+function convertGoogleRoute(
+  route: NonNullable<GoogleRoutesResponse['routes']>[number],
+  origin: LatLng,
+  destination: PlaceResult,
+  mode: TravelMode,
+): RoutePlan {
 
   const polyline = route.polyline?.encodedPolyline
     ? decodePolyline(route.polyline.encodedPolyline)
@@ -244,6 +297,9 @@ export function parseGoogleRoutesResponse(
     durationSeconds: parseDurationSeconds(route.duration),
     polyline,
     steps,
+    summary: route.description?.trim() || undefined,
+    // 料金情報が返ったルートだけ有料と断定できる。返らない場合は不明（undefined）のままにする。
+    hasToll: (route.travelAdvisory?.tollInfo?.estimatedPrice?.length ?? 0) > 0 ? true : undefined,
   }
 }
 
@@ -370,6 +426,8 @@ export interface GoogleRoutesResponse {
   routes?: Array<{
     distanceMeters?: number
     duration?: string
+    description?: string
+    travelAdvisory?: { tollInfo?: { estimatedPrice?: unknown[] } }
     polyline?: { encodedPolyline?: string }
     legs?: Array<{
       steps?: Array<{

@@ -98,6 +98,8 @@ export function createDefaultConfig(envOverrides: BuildEnvOverrides = readBuildE
     orientation: 'heading-up',
     autoStartNavigationFromTalk: true,
     zoom: DEFAULT_MAP_ZOOM,
+    avoidHighways: false,
+    avoidTolls: false,
   }
 }
 
@@ -210,6 +212,9 @@ export function mergeConfig(raw: unknown, base: AppConfig = createDefaultConfig(
         ? obj.autoStartNavigationFromTalk
         : base.autoStartNavigationFromTalk,
     zoom,
+    avoidHighways:
+      typeof obj.avoidHighways === 'boolean' ? obj.avoidHighways : base.avoidHighways,
+    avoidTolls: typeof obj.avoidTolls === 'boolean' ? obj.avoidTolls : base.avoidTolls,
   }
 }
 

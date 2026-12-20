@@ -26,8 +26,19 @@ export type MicSource = 'glasses' | 'phone'
 /** 地図の向き。進行方向上向き（純正 Navigate 風）または北上固定。 */
 export type MapOrientation = 'heading-up' | 'north-up'
 
-/** G2 側の表示画面モード。`mode-select` は移動方法の選択リスト画面。 */
-export type ScreenMode = 'map' | 'talk' | 'mode-select'
+/**
+ * G2 側の表示画面モード。
+ * `mode-select` は移動方法の選択リスト、`route-select` は候補ルートの文字一覧画面。
+ */
+export type ScreenMode = 'map' | 'talk' | 'mode-select' | 'route-select'
+
+/** 車ルートの道路種別オプション（高速道路・有料道路を避けるか）。 */
+export interface RouteOptions {
+  /** true なら高速道路を避ける（既定 false = 高速あり）。 */
+  avoidHighways: boolean
+  /** true なら有料道路を避ける（既定 false = 有料道路あり）。 */
+  avoidTolls: boolean
+}
 
 /** 単一のバックエンド接続設定（OpenAI 互換 /v1/chat/completions 契約）。 */
 export interface BackendProfile {
@@ -65,6 +76,10 @@ export interface AppConfig {
   autoStartNavigationFromTalk: boolean
   /** 地図ズームレベル（13〜18）。 */
   zoom: number
+  /** 車ルートで高速道路を避けるか（既定 false = 高速あり）。 */
+  avoidHighways: boolean
+  /** 車ルートで有料道路を避けるか（既定 false = 有料道路あり）。 */
+  avoidTolls: boolean
 }
 
 /** 緯度・経度の基本座標。 */
@@ -143,6 +158,12 @@ export interface RoutePlan {
   steps: RouteStep[]
   /** OSM で公共交通機関を選択した場合などの補足注意文。 */
   notice?: string
+  /** ルートの特徴を示す短い要約（主要道路名や Google の description）。 */
+  summary?: string
+  /** 高速道路を含むか（プロバイダが判定できた場合のみ）。 */
+  hasHighway?: boolean
+  /** 有料道路を含むか（プロバイダが判定できた場合のみ）。 */
+  hasToll?: boolean
 }
 
 /** 現在地に対するルート進行状態。 */
@@ -171,4 +192,8 @@ export interface NavIntent {
   action: 'navigate' | 'change_mode' | 'stop'
   destination?: string
   mode?: TravelMode
+  /** 「高速なしで」等の指定。true=避ける / false=使う / 未指定=設定を変えない。 */
+  avoidHighways?: boolean
+  /** 「有料道路を使わずに」等の指定。true=避ける / false=使う / 未指定=設定を変えない。 */
+  avoidTolls?: boolean
 }

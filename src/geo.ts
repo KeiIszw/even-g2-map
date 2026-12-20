@@ -59,14 +59,16 @@ export function bearingDegrees(from: LatLng, to: LatLng): number {
 }
 
 /**
- * Google Encoded Polyline Algorithm Format（精度 1e-5）を座標列へデコードする。
+ * Encoded Polyline Algorithm Format を座標列へデコードする。
  *
- * Google Routes API v2 の `polyline.encodedPolyline` 解析に使用する。
+ * Google Routes API v2 の `polyline.encodedPolyline`（精度 1e5）と、
+ * Valhalla の `shape`（polyline6 = 精度 1e6）の両方に使う。
  *
  * @param encoded エンコード済みポリライン文字列
+ * @param precision 座標の整数化倍率。Google は 1e5（既定）、Valhalla は 1e6
  * @returns 緯度・経度の配列
  */
-export function decodePolyline(encoded: string): LatLng[] {
+export function decodePolyline(encoded: string, precision = 1e5): LatLng[] {
   const points: LatLng[] = []
   let index = 0
   let lat = 0
@@ -92,7 +94,7 @@ export function decodePolyline(encoded: string): LatLng[] {
     } while (byte >= 0x20 && index < encoded.length)
     lng += result & 1 ? ~(result >> 1) : result >> 1
 
-    points.push({ lat: lat / 1e5, lng: lng / 1e5 })
+    points.push({ lat: lat / precision, lng: lng / precision })
   }
   return points
 }

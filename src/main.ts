@@ -2,9 +2,12 @@
  * G2 Map Nav のメインエントリーポイント＆状態コントローラ。
  *
  * Even App WebView 上では `@evenrealities/even_hub_sdk` を初期化して G2 スマートグラスの
- * HUD（純正 Navigate 風マップ画面 / AI トークウィンドウ画面）、マイク録音、位置情報、
+ * HUD（純正 Navigate 風マップ画面 / AI トークウィンドウ / ルート候補一覧画面）、マイク録音、位置情報、
  * コンテキストメニュー、ジェスチャーイベントを統合制御する。
  * PC ブラウザ単体で開いた場合は Even Bridge なしで安全にプレビュー起動する。
+ *
+ * 音声入力は文字起こし後に自動送信せず、ユーザーが「送信」か「破棄」を選ぶ確認状態を挟む。
+ * ルートは複数候補を保持し、高速・有料道路の回避設定を検索へ反映する。
  *
  * 副作用: DOM 描画、位置情報購読、外部 API（地図・STT・AI）通信、G2 デバイス制御。
  */
@@ -33,6 +36,7 @@ import {
 import {
   G2_MENU_ID,
   G2DisplayController,
+  MAX_ROUTE_LIST_ITEMS,
   MODE_SELECT_ORDER,
   type MapHudTexts,
   type TalkHudTexts,
@@ -49,7 +53,7 @@ import {
 import { parseDefaultNavFallback, sendChatMessage } from './llm.ts'
 import { G2MapRenderer } from './map-renderer.ts'
 import {
-  computeRoute,
+  computeRoutes,
   mapProviderShortLabel,
   resolveEffectiveMapProvider,
   reverseGeocode,
@@ -91,6 +95,9 @@ const NAV_ONLY_MODE_MESSAGE =
 
 /** トーク画面 1 ページあたりの目安文字数（576×204 の G2 テキスト領域向け）。 */
 const TALK_PAGE_CHAR_BUDGET = 160
+
+/** 確認画面で G2 に表示する認識結果の最大文字数（本文領域に「操作ガイド」と併せて収まる量）。 */
+const CONFIRM_DISPLAY_MAX_CHARS = 100
 
 /** Even App WebView 環境かどうかを判定して安全に Bridge を取得する。 */
 async function tryConnectEvenBridge(): Promise<EvenAppBridge | null> {
@@ -148,12 +155,19 @@ async function bootstrap(): Promise<void> {
   let headingDeg = 0
   /** GPS が十分な速度で有効な進行方向を返している間は true（徒歩でもコンパスより GPS を優先する）。 */
   let gpsHeadingTrusted = false
+  /** 取得済みの全候補ルート（先頭が推奨）。`route` は常に `routeCandidates[selectedRouteIndex]` と同期する。 */
+  let routeCandidates: RoutePlan[] = []
+  let selectedRouteIndex = 0
   let route: RoutePlan | null = null
   let progress: NavProgress | null = null
   let candidates: PlaceResult[] = []
   let chatHistory: ChatMessage[] = []
   let talkPageIndex = 0
-  let voiceState: 'idle' | 'recording' | 'transcribing' | 'thinking' = 'idle'
+  let voiceState: 'idle' | 'recording' | 'transcribing' | 'confirming' | 'thinking' = 'idle'
+  /** 文字起こし完了後、送信/破棄の確定待ちになっている認識結果。 */
+  let pendingTranscript = ''
+  /** 録音を始めた画面。破棄したときに G2 をこの画面へ戻す（地図運転中の誤認識で画面が変わりっぱなしになるのを防ぐ）。 */
+  let voiceOriginScreen: 'map' | 'talk' = 'map'
   /** ブラウザ音声認識で聞き取り中か（G2 PCM 録音と区別し、長押し解除で PCM 停止処理に入らないため）。 */
   let browserSpeechActive = false
   let pcmChunks: Uint8Array[] = []
@@ -211,6 +225,9 @@ async function bootstrap(): Promise<void> {
     }
     if (voiceState === 'transcribing') {
       return { status: `${clockLabel()} STT`, turn: '文字起こし中…', footer: ' ' }
+    }
+    if (voiceState === 'confirming') {
+      return { status: `${clockLabel()} 確認`, turn: '認識結果の確認待ち\nトーク画面で送信/破棄', footer: ' ' }
     }
     if (voiceState === 'thinking') {
       return {
@@ -273,6 +290,12 @@ async function bootstrap(): Promise<void> {
     if (voiceState === 'transcribing') {
       return ['音声を文字起こししています…']
     }
+    if (voiceState === 'confirming') {
+      // G2 の本文領域（576×204）に収めるため、長い認識結果は表示だけ切り詰める（送信は全文）
+      return [
+        `認識結果の確認:\n「${truncate(pendingTranscript, CONFIRM_DISPLAY_MAX_CHARS)}」\n\nタップ: 送信 / ダブルタップ: 破棄`,
+      ]
+    }
     if (voiceState === 'thinking') {
       return [`${backendLabel(config.activeBackend)} の応答を待っています…`]
     }
@@ -297,6 +320,14 @@ async function bootstrap(): Promise<void> {
     const pages = buildTalkPages()
     talkPageIndex = Math.max(0, Math.min(talkPageIndex, pages.length - 1))
     const pageMeta = pages.length > 1 ? ` ${talkPageIndex + 1}/${pages.length}` : ''
+    if (voiceState === 'confirming') {
+      const engine = isBackendConfigured(config) ? backendLabel(config.activeBackend) : 'ローカル'
+      return {
+        header: `${clockLabel()} 確認 [${engine}]`,
+        body: pages[0] ?? '',
+        footer: 'タップ:送信  2回:破棄  長押し:録り直し',
+      }
+    }
     const header = `${clockLabel()} TALK [${backendLabel(config.activeBackend)}] ${travelModeLabel(config.travelMode)}${pageMeta}`
     const footer = '長押し:音声  上下:ページ  ダブルタップ:地図へ'
     return {
@@ -308,6 +339,31 @@ async function bootstrap(): Promise<void> {
 
   // ---- Companion UI マウント ------------------------------------------------
   let ui: CompanionUiHandle | null = null
+
+  /**
+   * G2 をトーク画面へ切り替える。確認中は「送信する/破棄する」入りメニューで構築する
+   * （メニューはページ構築時にしか差し替えられないため、確認状態を必ず渡す）。
+   */
+  const showTalkOnG2 = () => display.showTalkScreen(buildTalkHudTexts(), voiceState === 'confirming')
+
+  /** ルート検索・一覧表示に使う高速・有料の回避設定を現在の設定から作る。 */
+  const currentRouteOptions = () => ({
+    avoidHighways: config.avoidHighways,
+    avoidTolls: config.avoidTolls,
+  })
+
+  /** G2 がルート一覧画面を表示中なら、最新の候補・選択・回避設定で一覧を作り直す。 */
+  const refreshRouteSelectScreenIfShown = async () => {
+    if (display.getScreenMode() !== 'route-select') return
+    await display.showRouteSelectScreen(routeCandidates, selectedRouteIndex, currentRouteOptions())
+  }
+
+  /** 候補ルート群と選択位置を更新し、`route` を選択中ルートへ同期する。 */
+  const applyRouteCandidates = (plans: RoutePlan[], selectedIndex = 0) => {
+    routeCandidates = plans
+    selectedRouteIndex = Math.max(0, Math.min(selectedIndex, plans.length - 1))
+    route = plans[selectedRouteIndex] ?? null
+  }
 
   const setStatus = (level: 'ok' | 'busy' | 'err', text: string, banner = '') => {
     statusLevel = level
@@ -339,6 +395,9 @@ async function bootstrap(): Promise<void> {
       hasRealGpsFix,
       candidates,
       route,
+      routeCandidates,
+      selectedRouteIndex,
+      pendingTranscript,
       chatHistory,
       isRecording: voiceState === 'recording',
       isSimulating: simTimer !== null,
@@ -376,8 +435,10 @@ async function bootstrap(): Promise<void> {
     setStatus('busy', 'ルート検索中…')
     await refreshAllViews()
     try {
-      const plan = await computeRoute(fix, place, config.travelMode, config)
-      route = plan
+      const plans = await computeRoutes(fix, place, config.travelMode, config)
+      const plan = plans[0]
+      if (!plan) throw new Error('ルートが見つかりませんでした。')
+      applyRouteCandidates(plans)
       candidates = []
       // 静止中でも出発方向を向くように初期ヘディングをルート先方向へ合わせる
       if (plan.polyline.length >= 2) {
@@ -397,19 +458,58 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  const rerouteCurrentDestination = async () => {
+  const rerouteCurrentDestination = async (reportErrors = false) => {
     if (!route || rerouting) return
     rerouting = true
     try {
-      const nextPlan = await computeRoute(fix, route.destination, config.travelMode, config)
-      route = nextPlan
-      setStatus('ok', 'ルート再計算完了', nextPlan.notice ?? '')
+      const plans = await computeRoutes(fix, route.destination, config.travelMode, config)
+      if (plans.length === 0) throw new Error('ルートが見つかりませんでした。')
+      applyRouteCandidates(plans)
+      setStatus('ok', 'ルート再計算完了', plans[0]?.notice ?? '')
+      await refreshRouteSelectScreenIfShown()
     } catch (error) {
       console.warn('自動リルート失敗', error)
+      // 設定変更（高速・有料の切替等）による再検索の失敗は、ユーザーが気づけるよう表示する
+      if (reportErrors) {
+        setStatus('err', 'ルート再検索失敗', error instanceof Error ? error.message : String(error))
+      }
     } finally {
       rerouting = false
       scheduleMapRender()
     }
+  }
+
+  /**
+   * 候補ルートのうち index のルートを選択し、地図・HUD・スマホ一覧を即更新する。
+   * 走行デモ中は元ルートの座標列を辿っているため停止する。
+   */
+  const selectRouteIndex = (index: number) => {
+    if (index < 0 || index >= routeCandidates.length) return
+    stopSimulation()
+    applyRouteCandidates(routeCandidates, index)
+    if (route && route.polyline.length >= 2) {
+      headingDeg = bearingDegrees(route.polyline[0], route.polyline[Math.min(3, route.polyline.length - 1)])
+    }
+    setStatus('ok', `ルート${index + 1}を選択`, route?.notice ?? '')
+    void refreshRouteSelectScreenIfShown().then(() => refreshAllViews())
+  }
+
+  /**
+   * 高速/有料の回避設定を 1 つ反転して保存し、車モードで案内中なら即座に再検索する。
+   * OSM の Valhalla / Google の routeModifiers は車ルートにのみ有効なため、他モードでは再検索しない。
+   */
+  const toggleRoadOption = async (key: 'avoidHighways' | 'avoidTolls') => {
+    config = { ...config, [key]: !config[key] }
+    await saveConfig(config, bridge)
+    ui?.syncSettingsForm(config)
+    const label = key === 'avoidHighways' ? '高速道路' : '有料道路'
+    setStatus('ok', `${label}: ${config[key] ? 'なし' : 'あり'}`)
+    if (route && config.travelMode === 'driving') {
+      await rerouteCurrentDestination(true)
+    } else {
+      await refreshRouteSelectScreenIfShown()
+    }
+    await refreshAllViews()
   }
 
   const handleSearchPlaces = async (query: string) => {
@@ -448,6 +548,19 @@ async function bootstrap(): Promise<void> {
     }
     if (intent.action === 'navigate' && intent.destination) {
       const nextMode = intent.mode ?? config.travelMode
+      // 「高速なしで」等の指定は、検索前に設定へ反映して今回のルート検索から効かせる
+      if (
+        (intent.avoidHighways !== undefined && intent.avoidHighways !== config.avoidHighways) ||
+        (intent.avoidTolls !== undefined && intent.avoidTolls !== config.avoidTolls)
+      ) {
+        config = {
+          ...config,
+          avoidHighways: intent.avoidHighways ?? config.avoidHighways,
+          avoidTolls: intent.avoidTolls ?? config.avoidTolls,
+        }
+        await saveConfig(config, bridge)
+        ui?.syncSettingsForm(config)
+      }
       setStatus('busy', `「${intent.destination}」を検索中…`)
       await refreshAllViews()
       try {
@@ -503,11 +616,11 @@ async function bootstrap(): Promise<void> {
 
   const stopNavigation = () => {
     stopSimulation()
-    route = null
+    applyRouteCandidates([])
     progress = null
     candidates = []
     setStatus('ok', '案内終了')
-    void refreshAllViews()
+    void refreshRouteSelectScreenIfShown().then(() => refreshAllViews())
   }
 
   // ---- ルート走行シミュレーション（GPS なし環境での動作確認用） ----------------
@@ -626,23 +739,90 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  /** 録音開始時点の画面（トークなら 'talk'、それ以外は地図扱い）を返す。 */
+  const currentVoiceOrigin = (): 'map' | 'talk' =>
+    display.getScreenMode() === 'talk' ? 'talk' : 'map'
+
   /**
-   * ブラウザ音声認識（API キー不要）で 1 回聞き取り、認識文をそのままトーク送信へ流す。
+   * 文字起こし結果を確認状態にして、G2 とスマホの両方へ「送信/破棄」の選択を出す。
+   * 誤認識がそのまま AI やルート検索へ流れないよう、STT 完了後は必ずここを通す。
+   */
+  const beginTranscriptConfirmation = async (transcript: string) => {
+    const text = transcript.trim()
+    if (!text) {
+      voiceState = 'idle'
+      setStatus('err', '認識結果が空です', '音声を認識できませんでした。もう一度話してください。')
+      await refreshAllViews()
+      return
+    }
+    pendingTranscript = text
+    voiceState = 'confirming'
+    setStatus('ok', '認識結果を確認してください', 'タップ:送信 / ダブルタップ:破棄（スマホは下のカードで操作）')
+    await showTalkOnG2()
+    ui?.setActiveTab('talk')
+    await refreshAllViews()
+  }
+
+  /**
+   * 確認中の認識結果を送信する。
+   *
+   * @param editedText スマホ画面で編集された最終テキスト。省略時は認識結果そのまま
+   */
+  const confirmPendingTranscript = async (editedText?: string) => {
+    if (voiceState !== 'confirming') return
+    const finalText = (editedText ?? pendingTranscript).trim()
+    if (!finalText) {
+      setStatus('err', '送信する文字がありません', '認識結果が空です。破棄するか録り直してください。')
+      await refreshAllViews()
+      return
+    }
+    pendingTranscript = ''
+    voiceState = 'idle'
+    // 確認用メニューを通常のトークメニューへ戻すため、画面を再構築してから送る
+    await showTalkOnG2()
+    ui?.setActiveTab('talk')
+    await handleSendTalkText(finalText)
+  }
+
+  /** 確認中の認識結果を破棄する。録音を始めた画面が地図だった場合は G2 を地図へ戻す。 */
+  const discardPendingTranscript = async () => {
+    if (voiceState !== 'confirming') return
+    pendingTranscript = ''
+    voiceState = 'idle'
+    setStatus('ok', '破棄しました')
+    if (voiceOriginScreen === 'map') {
+      await display.showMapScreen(buildMapHudTexts())
+      ui?.setActiveTab('nav')
+    } else {
+      await showTalkOnG2()
+    }
+    await refreshAllViews()
+  }
+
+  /** 確認中の認識結果を捨てて録り直す（録音開始元の画面は引き継ぐ）。 */
+  const rerecordFromConfirmation = async () => {
+    if (voiceState !== 'confirming') return
+    const origin = voiceOriginScreen
+    pendingTranscript = ''
+    voiceState = 'idle'
+    await startVoiceRecording(origin)
+  }
+
+  /**
+   * ブラウザ音声認識（API キー不要）で 1 回聞き取り、認識文を確認状態へ渡す。
    * G2 未接続のスマホ/PC ブラウザでも使える。
    */
-  const runBrowserSpeechInput = async () => {
+  const runBrowserSpeechInput = async (origin: 'map' | 'talk' = currentVoiceOrigin()) => {
     if (voiceState !== 'idle') return
+    voiceOriginScreen = origin
     browserSpeechActive = true
     voiceState = 'recording'
     setStatus('busy', '音声認識中…（話してください）')
     await refreshAllViews()
     try {
       const transcript = await transcribeViaBrowserSpeech(config.sttLanguage)
-      voiceState = 'idle'
       browserSpeechActive = false
-      if (bridge) await display.showTalkScreen(buildTalkHudTexts())
-      ui?.setActiveTab('talk')
-      await handleSendTalkText(transcript)
+      await beginTranscriptConfirmation(transcript)
     } catch (error) {
       voiceState = 'idle'
       browserSpeechActive = false
@@ -652,12 +832,13 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  const startVoiceRecording = async () => {
+  const startVoiceRecording = async (origin: 'map' | 'talk' = currentVoiceOrigin()) => {
     if (!bridge || voiceState !== 'idle') return
+    voiceOriginScreen = origin
     // 実効 STT が browser / none のときは G2 PCM を使えないため、ブラウザ音声認識か案内に切り替える
     const sttProvider = resolveEffectiveSttProvider(config, isBrowserSpeechSupported())
     if (sttProvider === 'browser') {
-      await runBrowserSpeechInput()
+      await runBrowserSpeechInput(origin)
       return
     }
     if (sttProvider === 'none') {
@@ -702,9 +883,7 @@ async function bootstrap(): Promise<void> {
 
     try {
       const transcript = await transcribePcm(pcm, config)
-      voiceState = 'idle'
-      await display.showTalkScreen(buildTalkHudTexts())
-      await handleSendTalkText(transcript)
+      await beginTranscriptConfirmation(transcript)
     } catch (error) {
       voiceState = 'idle'
       const message = error instanceof Error ? error.message : String(error)
@@ -716,6 +895,11 @@ async function bootstrap(): Promise<void> {
   const toggleVoiceRecording = async () => {
     // ブラウザ音声認識は無音で自動終了する 1 回完結の入力なので、録音中の再押下は無視する
     if (browserSpeechActive) return
+    // 確認中にもう一度押したら、認識結果を捨てて録り直す
+    if (voiceState === 'confirming') {
+      await rerecordFromConfirmation()
+      return
+    }
     if (voiceState === 'idle' && !bridge) {
       // G2 未接続: ブラウザ音声認識が使えるときだけ音声入力できる
       if (resolveEffectiveSttProvider(config, isBrowserSpeechSupported()) === 'browser') {
@@ -776,12 +960,17 @@ async function bootstrap(): Promise<void> {
     onStopNavigation: stopNavigation,
     onToggleSimulation: toggleSimulation,
     onOpenTalkOnG2: () => {
-      void display.showTalkScreen(buildTalkHudTexts()).then(() => refreshAllViews())
+      void showTalkOnG2().then(() => refreshAllViews())
     },
     onBackToMapOnG2: () => {
       void display.showMapScreen(buildMapHudTexts()).then(() => refreshAllViews())
     },
     onSendTalkText: handleSendTalkText,
+    onConfirmTranscript: confirmPendingTranscript,
+    onDiscardTranscript: () => void discardPendingTranscript(),
+    onToggleAvoidHighways: () => toggleRoadOption('avoidHighways'),
+    onToggleAvoidTolls: () => toggleRoadOption('avoidTolls'),
+    onSelectRoute: selectRouteIndex,
     onToggleVoiceRecording: toggleVoiceRecording,
     onApplyNavIntent: applyNavIntent,
     onClearChat: () => {
@@ -812,8 +1001,11 @@ async function bootstrap(): Promise<void> {
         (resolveEffectiveMapProvider(config) === 'google' &&
           (prev.googleMapsApiKey !== config.googleMapsApiKey ||
             prev.useGoogleStaticMapTiles !== config.useGoogleStaticMapTiles))
-      if (mapChanged && route) {
-        void rerouteCurrentDestination()
+      // 高速・有料の回避設定が変わったら、車ルートで案内中の場合だけ再検索する
+      const roadOptionsChanged =
+        prev.avoidHighways !== config.avoidHighways || prev.avoidTolls !== config.avoidTolls
+      if (route && (mapChanged || (roadOptionsChanged && config.travelMode === 'driving'))) {
+        void rerouteCurrentDestination(roadOptionsChanged)
       }
       await refreshAllViews()
     },
@@ -852,6 +1044,12 @@ async function bootstrap(): Promise<void> {
         return
       }
 
+      // ルート一覧も同様に、選択確定を index 付きで処理する
+      if (display.getScreenMode() === 'route-select') {
+        void handleRouteSelectEvent(event)
+        return
+      }
+
       if (eventType === undefined) return
       void handleGestureEvent(eventType)
     })
@@ -863,7 +1061,7 @@ async function bootstrap(): Promise<void> {
   /** 移動方法選択画面を閉じ、開く前の画面（地図またはトーク）へ戻る。 */
   const returnFromModeSelect = async () => {
     if (modeSelectReturnScreen === 'talk') {
-      await display.showTalkScreen(buildTalkHudTexts())
+      await showTalkOnG2()
       ui?.setActiveTab('talk')
     } else {
       await display.showMapScreen(buildMapHudTexts())
@@ -896,10 +1094,59 @@ async function bootstrap(): Promise<void> {
     await handleChangeTravelMode(selected)
   }
 
+  /** ルート一覧画面を閉じて地図画面へ戻る。 */
+  const returnFromRouteSelect = async () => {
+    await display.showMapScreen(buildMapHudTexts())
+    ui?.setActiveTab('nav')
+    await refreshAllViews()
+  }
+
+  /**
+   * ルート一覧画面でのイベント処理。リストの選択確定でそのルートを採用して地図へ戻り、
+   * ダブルタップは変更せず地図へ戻る（スクロールはリスト内カーソル移動なので無視）。
+   */
+  const handleRouteSelectEvent = async (event: EvenHubEvent) => {
+    const eventType =
+      event.listEvent?.eventType ?? event.sysEvent?.eventType ?? event.textEvent?.eventType
+    if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      await returnFromRouteSelect()
+      return
+    }
+    const list = event.listEvent
+    if (!list) return
+    const isConfirm =
+      eventType === OsEventTypeList.CLICK_EVENT ||
+      (eventType === undefined && list.currentSelectItemIndex !== undefined)
+    if (!isConfirm) return
+    const index = list.currentSelectItemIndex ?? 0
+    // 0 件時の案内行（目的地を設定してください）や表示上限外は選択扱いにしない
+    if (index >= Math.min(routeCandidates.length, MAX_ROUTE_LIST_ITEMS)) return
+    await returnFromRouteSelect()
+    selectRouteIndex(index)
+  }
+
   const handleMenuClick = async (itemID?: number) => {
     switch (itemID) {
+      case G2_MENU_ID.CONFIRM_SEND:
+        await confirmPendingTranscript()
+        break
+      case G2_MENU_ID.DISCARD_TRANSCRIPT:
+        await discardPendingTranscript()
+        break
+      case G2_MENU_ID.OPEN_ROUTE_SELECT:
+        await display.showRouteSelectScreen(routeCandidates, selectedRouteIndex, currentRouteOptions())
+        break
+      case G2_MENU_ID.BACK_FROM_ROUTE:
+        await returnFromRouteSelect()
+        break
+      case G2_MENU_ID.TOGGLE_HIGHWAY:
+        await toggleRoadOption('avoidHighways')
+        break
+      case G2_MENU_ID.TOGGLE_TOLL:
+        await toggleRoadOption('avoidTolls')
+        break
       case G2_MENU_ID.OPEN_TALK:
-        await display.showTalkScreen(buildTalkHudTexts())
+        await showTalkOnG2()
         ui?.setActiveTab('talk')
         await refreshAllViews()
         break
@@ -946,14 +1193,26 @@ async function bootstrap(): Promise<void> {
   }
 
   const handleGestureEvent = async (eventType: OsEventTypeList) => {
-    // 長押し開始→録音、離す→文字起こし＆送信（マップ/トーク両画面共通）
+    // 長押し開始→録音、離す→文字起こし→確認画面（マップ/トーク両画面共通）。
+    // 確認中の長押しは認識結果を捨てた録り直し。
     if (eventType === OsEventTypeList.LONG_PRESS_EVENT) {
-      await startVoiceRecording()
+      if (voiceState === 'confirming') await rerecordFromConfirmation()
+      else await startVoiceRecording()
       return
     }
     if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
       if (voiceState === 'recording' && !browserSpeechActive) {
         await stopVoiceRecordingAndSubmit()
+      }
+      return
+    }
+
+    // 確認中のトーク画面: タップ=送信 / ダブルタップ=破棄
+    if (voiceState === 'confirming' && display.getScreenMode() === 'talk') {
+      if (eventType === OsEventTypeList.CLICK_EVENT) {
+        await confirmPendingTranscript()
+      } else if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+        await discardPendingTranscript()
       }
       return
     }
@@ -974,7 +1233,7 @@ async function bootstrap(): Promise<void> {
           scheduleMapRender()
         }
       } else if (eventType === OsEventTypeList.CLICK_EVENT) {
-        await display.showTalkScreen(buildTalkHudTexts())
+        await showTalkOnG2()
         ui?.setActiveTab('talk')
         await refreshAllViews()
       } else if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {

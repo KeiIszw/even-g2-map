@@ -46,6 +46,7 @@ export function buildNavSystemPrompt(context: NavContextSnapshot): string {
     '雑談や一般的な質問にはそのまま親切に答えてください。',
     'ユーザーが目的地への案内・ルート検索・移動手段変更・案内終了を求めた場合は、通常の短い返答の末尾に必ず次の1行タグだけを追加してください:',
     '[NAV_JSON]{"action":"navigate","destination":"具体的な施設名や住所","mode":"walking|driving|cycling|transit"}[/NAV_JSON]',
+    '「高速なし/一般道/下道」なら "avoidHighways":true、「有料道路なし/無料道路」なら "avoidTolls":true を navigate に加えてください（高速ありは false、指定なしは省略）。',
     '移動手段の指定がない場合は mode を省略可。移動手段変更のみは {"action":"change_mode","mode":"..."}、案内終了は {"action":"stop"} を使ってください。',
   ].join('\n')
 }
@@ -215,6 +216,8 @@ export function parseDirectVoiceCommand(utterance: string): NavIntent | undefine
     return { action: 'stop' }
   }
 
+  // 道路種別の指定（「高速なしで」等）は目的地文字列に混ざらないよう先に取り除く
+  const { cleaned: textWithoutRoadPhrases, ...roadOptions } = extractRoadOptions(text)
   const detectedMode = detectTravelModeFromText(text)
 
   // 2. 目的地指定パターン（「<場所>まで〜」「<場所>へ案内〜」「目的地を<場所>に〜」）
@@ -226,7 +229,7 @@ export function parseDirectVoiceCommand(utterance: string): NavIntent | undefine
   ]
 
   for (const pattern of destPatterns) {
-    const m = text.match(pattern)
+    const m = textWithoutRoadPhrases.match(pattern)
     if (m?.[1]) {
       const cleanedDest = stripModePhrases(m[1]).trim()
       if (cleanedDest.length >= 2 && !isPronounOnly(cleanedDest)) {
@@ -234,6 +237,7 @@ export function parseDirectVoiceCommand(utterance: string): NavIntent | undefine
           action: 'navigate',
           destination: cleanedDest,
           ...(detectedMode ? { mode: detectedMode } : {}),
+          ...roadOptions,
         }
       }
     }
@@ -311,6 +315,50 @@ export function parseDefaultNavFallback(utterance: string): NavIntent | undefine
   return { action: 'navigate', destination: cleaned }
 }
 
+/**
+ * 高速道路・有料道路の指定フレーズ。上から順に評価し、値は設定へ反映する真偽
+ * （true = 避ける / false = 使う）。助詞「で」「に」まで含めて取り除けるようにしている。
+ * 例: "高速なしで" "高速道路を使わずに" "一般道で" "下道で" "有料道路なしで" "無料道路で" "高速ありで"
+ */
+const ROAD_OPTION_PATTERNS: ReadonlyArray<{
+  key: 'avoidHighways' | 'avoidTolls'
+  value: boolean
+  pattern: RegExp
+}> = [
+  { key: 'avoidHighways', value: false, pattern: /高速(?:道路)?(?:あり|有り|を使(?:って|う|用))(?:で|に)?/ },
+  {
+    key: 'avoidHighways',
+    value: true,
+    pattern: /(?:高速(?:道路)?(?:は|を)?(?:使わ(?:ない|ず)|使用しない|なし|無し|抜き|避け(?:て|る)?)|一般道|下道)(?:のみ|だけ)?(?:で|に)?/,
+  },
+  { key: 'avoidTolls', value: false, pattern: /有料(?:道路)?(?:あり|有り|を使(?:って|う|用))(?:で|に)?/ },
+  {
+    key: 'avoidTolls',
+    value: true,
+    pattern: /(?:有料(?:道路)?(?:は|を)?(?:使わ(?:ない|ず)|使用しない|なし|無し|抜き|避け(?:て|る)?)|無料(?:の)?道路)(?:のみ|だけ)?(?:で|に)?/,
+  },
+]
+
+/**
+ * 発話から高速・有料道路の指定を抽出し、その語句を除いた本文も返す。
+ * 指定が無い項目は戻り値に含めない（＝現在の設定を変えない）。
+ */
+function extractRoadOptions(text: string): {
+  cleaned: string
+  avoidHighways?: boolean
+  avoidTolls?: boolean
+} {
+  let cleaned = text
+  const result: { avoidHighways?: boolean; avoidTolls?: boolean } = {}
+  for (const { key, value, pattern } of ROAD_OPTION_PATTERNS) {
+    if (pattern.test(cleaned)) {
+      result[key] = value
+      cleaned = cleaned.replace(pattern, '')
+    }
+  }
+  return { cleaned: cleaned.trim(), ...result }
+}
+
 /** 日本語テキストから移動手段キーワードを検出する。 */
 export function detectTravelModeFromText(text: string): TravelMode | undefined {
   if (/(公共交通|電車|バス|地下鉄|列車|乗換|乗り換え|transit)/i.test(text)) return 'transit'
@@ -356,6 +404,8 @@ function validateNavIntentJson(jsonText: string): NavIntent | undefined {
       action: 'navigate',
       destination,
       ...(mode ? { mode } : {}),
+      ...(typeof parsed.avoidHighways === 'boolean' ? { avoidHighways: parsed.avoidHighways } : {}),
+      ...(typeof parsed.avoidTolls === 'boolean' ? { avoidTolls: parsed.avoidTolls } : {}),
     }
   } catch {
     return undefined

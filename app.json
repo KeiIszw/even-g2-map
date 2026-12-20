@@ -26,6 +26,7 @@
         "https://tile.openstreetmap.jp",
         "https://tile.openstreetmap.org",
         "https://routing.openstreetmap.de",
+        "https://valhalla1.openstreetmap.de",
         "https://router.project-osrm.org",
         "https://nominatim.openstreetmap.org",
         "https://photon.komoot.io",

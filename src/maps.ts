@@ -5,8 +5,8 @@
  * 呼び分ける。Google Maps が選択されていても API キーが空の場合は自動的に OSM へ
  * フォールバックし、設定不備でも基本ナビが動作するようにする。
  */
-import { computeRouteGoogle, searchPlacesGoogle } from './maps-google.ts'
-import { computeRouteOsm, reverseGeocodeOsm, searchPlacesOsm } from './maps-osm.ts'
+import { computeRoutesGoogle, searchPlacesGoogle } from './maps-google.ts'
+import { computeRoutesOsm, reverseGeocodeOsm, searchPlacesOsm } from './maps-osm.ts'
 import type { AppConfig, LatLng, MapProvider, PlaceResult, RoutePlan, TravelMode } from './types.ts'
 
 /** 実際にリクエストに使用する地図プロバイダを解決する。 */
@@ -45,15 +45,33 @@ export async function searchPlaces(
 }
 
 /**
- * 設定済みプロバイダで出発地から目的地へのルートを計算する。
+ * 設定済みプロバイダで出発地から目的地への候補ルートを計算する。
+ *
+ * 設定の `avoidHighways` / `avoidTolls` を自動で適用する（車モードのみ有効）。
  *
  * @param origin 出発地座標
  * @param destination 目的地
  * @param mode 移動手段（車・徒歩・自転車・公共交通機関）
  * @param config アプリ設定
  * @param fetchImpl テスト差し替え用 fetch
- * @returns ルート計画
+ * @returns 候補ルート（先頭が推奨ルート）
  */
+export async function computeRoutes(
+  origin: LatLng,
+  destination: PlaceResult,
+  mode: TravelMode,
+  config: AppConfig,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RoutePlan[]> {
+  const options = { avoidHighways: config.avoidHighways, avoidTolls: config.avoidTolls }
+  const provider = resolveEffectiveMapProvider(config)
+  if (provider === 'google') {
+    return computeRoutesGoogle(origin, destination, mode, options, config.googleMapsApiKey, fetchImpl)
+  }
+  return computeRoutesOsm(origin, destination, mode, options, fetchImpl)
+}
+
+/** 先頭（推奨）ルート 1 件だけを返す互換ラッパー。 */
 export async function computeRoute(
   origin: LatLng,
   destination: PlaceResult,
@@ -61,11 +79,8 @@ export async function computeRoute(
   config: AppConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<RoutePlan> {
-  const provider = resolveEffectiveMapProvider(config)
-  if (provider === 'google') {
-    return computeRouteGoogle(origin, destination, mode, config.googleMapsApiKey, fetchImpl)
-  }
-  return computeRouteOsm(origin, destination, mode, fetchImpl)
+  const plans = await computeRoutes(origin, destination, mode, config, fetchImpl)
+  return plans[0]!
 }
 
 /**

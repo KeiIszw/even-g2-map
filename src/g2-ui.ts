@@ -1,13 +1,15 @@
 /**
  * Even G2 スマートグラスの HUD ページ・コンテナ・メニュー・BLE 転送制御モジュール。
  *
- * Even Hub SDK v0.0.16 を用いて以下の 2 画面を切り替える:
+ * Even Hub SDK v0.0.16 を用いて以下の画面を切り替える:
  * 1. マップ画面（運転視界を空ける四隅 HUD。純正 Navigate を参考にコンパクト化）:
  *    - 右下 `160×124`: 1 枚の `ImageContainerProperty`（地図）
  *    - 左上 `252×92`: ターン案内 2〜3 行 / 右上 `152×32`: 極小ステータス / 左下 `252×46`: 残距離・ETA
  *    - 中央（x:260..408）は何も置かず、前方視界を確保する
  * 2. トークウィンドウ画面（AI 会話＆音声目的地設定）:
  *    - 全幅 `576×288`: 3 つの `TextContainerProperty`（ヘッダ / 会話本文 / 操作ヒント）
+ *    - 音声認識直後は同じレイアウトで「送信 / 破棄」の確認表示（メニュー先頭に送信/破棄）
+ * 3. 移動方法選択画面 / ルート候補（文字一覧）画面: 見出し + `ListContainerProperty`
  *
  * BLE 帯域保護のため、画像送信は必ず直列 `await` し、フレームハッシュが前回と一致する
  * スライスは再送をスキップする。
@@ -28,7 +30,7 @@ import {
   type EvenAppBridge,
 } from '@evenrealities/even_hub_sdk'
 import type { RenderedMapFrame } from './map-renderer.ts'
-import type { ScreenMode, TravelMode } from './types.ts'
+import type { RouteOptions, RoutePlan, ScreenMode, TravelMode } from './types.ts'
 
 /** G2 コンテキストメニューの項目 ID（非ゼロ・ページ内一意の規約に従う）。 */
 export const G2_MENU_ID = {
@@ -43,7 +45,24 @@ export const G2_MENU_ID = {
   CYCLE_BACKEND: 12,
   CLEAR_CHAT: 13,
   BACK_FROM_MODE: 14,
+  OPEN_ROUTE_SELECT: 15,
+  TOGGLE_HIGHWAY: 16,
+  TOGGLE_TOLL: 17,
+  BACK_FROM_ROUTE: 18,
+  /** 文字起こし確認中: 認識結果を送信する。 */
+  CONFIRM_SEND: 19,
+  /** 文字起こし確認中: 認識結果を破棄する。 */
+  DISCARD_TRANSCRIPT: 20,
 } as const
+
+/** ルート候補一覧に出す最大件数（G2 の 216px 高リストに無理なく収まる行数）。 */
+export const MAX_ROUTE_LIST_ITEMS = 5
+
+/** リスト 1 行の最大文字数。G2 リスト幅 520px に日本語 1 行で収まる目安。 */
+const ROUTE_LABEL_MAX_CHARS = 40
+
+/** ルート候補が 0 件のときにリストへ出す唯一の行。 */
+const ROUTE_LIST_EMPTY_LABEL = '目的地を設定してください'
 
 /** 移動方法選択リストの項目順（リストの選択 index と 1 対 1 で対応する）。 */
 export const MODE_SELECT_ORDER: readonly TravelMode[] = ['walking', 'driving', 'cycling', 'transit']
@@ -97,6 +116,8 @@ export class G2DisplayController {
   private currentScreen: ScreenMode = 'map'
   private lastTexts = new Map<number, string>()
   private lastMapHash = -1
+  /** 現在の talk ページが確認用メニューで構築されているか。 */
+  private talkConfirming = false
 
   private imagePushInFlight = false
   private queuedFrame: RenderedMapFrame | null = null
@@ -161,13 +182,21 @@ export class G2DisplayController {
     }
   }
 
-  /** トークウィンドウ画面へ切り替える（`rebuildPageContainer`）。 */
-  async showTalkScreen(texts: TalkHudTexts): Promise<void> {
+  /**
+   * トークウィンドウ画面へ切り替える（`rebuildPageContainer`）。
+   *
+   * @param texts ヘッダ/本文/フッタ
+   * @param isConfirming 文字起こし確認中か。メニュー先頭に「送信する/破棄する」を出す。
+   *   メニューはページ構築時にしか差し替えられないため、確認状態が前回と変わったときは
+   *   同じ talk 画面でも再構築する。
+   */
+  async showTalkScreen(texts: TalkHudTexts, isConfirming = false): Promise<void> {
     this.queuedFrame = null
-    if (this.currentScreen === 'talk' && this.initialized) {
+    if (this.currentScreen === 'talk' && this.initialized && this.talkConfirming === isConfirming) {
       await this.updateTalkTexts(texts)
       return
     }
+    this.talkConfirming = isConfirming
 
     this.currentScreen = 'talk'
     this.lastTexts.clear()
@@ -178,7 +207,7 @@ export class G2DisplayController {
       return
     }
 
-    const payload = buildTalkPagePayload(texts)
+    const payload = buildTalkPagePayload(texts, isConfirming)
     if (!this.initialized) {
       const result = await this.bridge.createStartUpPageContainer(
         new CreateStartUpPageContainer(payload),
@@ -210,6 +239,39 @@ export class G2DisplayController {
       return
     }
     const payload = buildModeSelectPagePayload(currentMode)
+    if (!this.initialized) {
+      const result = await this.bridge.createStartUpPageContainer(
+        new CreateStartUpPageContainer(payload),
+      )
+      this.initialized = result === 0
+    } else {
+      await this.bridge.rebuildPageContainer(new RebuildPageContainer(payload))
+    }
+  }
+
+  /**
+   * 候補ルートの文字一覧画面へ切り替える（`rebuildPageContainer`）。
+   * 地図画像の送信予約は破棄する（画面が変わると画像コンテナが無くなるため）。
+   *
+   * @param routes 候補ルート（先頭 {@link MAX_ROUTE_LIST_ITEMS} 件まで表示）
+   * @param selectedIndex 選択中ルートの index（`● ` 付きで示す）
+   * @param options 現在の高速・有料の回避設定（見出しに表示）
+   */
+  async showRouteSelectScreen(
+    routes: readonly RoutePlan[],
+    selectedIndex: number,
+    options: RouteOptions,
+  ): Promise<void> {
+    this.queuedFrame = null
+    this.currentScreen = 'route-select'
+    this.lastTexts.clear()
+    this.lastMapHash = -1
+
+    if (!this.bridge) {
+      this.initialized = true
+      return
+    }
+    const payload = buildRouteSelectPagePayload(routes, selectedIndex, options)
     if (!this.initialized) {
       const result = await this.bridge.createStartUpPageContainer(
         new CreateStartUpPageContainer(payload),
@@ -387,6 +449,9 @@ export function buildMapPagePayload(texts: MapHudTexts) {
       menuItems: [
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_TALK, itemName: 'トーク画面' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_MODE_SELECT, itemName: '移動方法' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_ROUTE_SELECT, itemName: 'ルート一覧' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_HIGHWAY, itemName: '高速 切替' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_TOLL, itemName: '有料 切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_MAP_PROVIDER, itemName: '地図切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_ORIENTATION, itemName: '向き切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.STOP_NAVIGATION, itemName: '案内終了' }),
@@ -395,8 +460,19 @@ export function buildMapPagePayload(texts: MapHudTexts) {
   }
 }
 
-/** トークウィンドウ画面（AI 会話＆音声目的地設定）のコンテナ構成を返す。 */
-export function buildTalkPagePayload(texts: TalkHudTexts) {
+/**
+ * トークウィンドウ画面（AI 会話＆音声目的地設定）のコンテナ構成を返す。
+ *
+ * @param texts ヘッダ/本文/フッタ
+ * @param isConfirming 文字起こし確認中なら、メニュー先頭に「送信する」「破棄する」を置く
+ */
+export function buildTalkPagePayload(texts: TalkHudTexts, isConfirming = false) {
+  const confirmItems = isConfirming
+    ? [
+        new MenuItemProperty({ itemID: G2_MENU_ID.CONFIRM_SEND, itemName: '送信する' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.DISCARD_TRANSCRIPT, itemName: '破棄する' }),
+      ]
+    : []
   return {
     containerTotalNum: 3,
     textObject: [
@@ -442,6 +518,7 @@ export function buildTalkPagePayload(texts: TalkHudTexts) {
     ],
     menuObject: new MenuContainerProperty({
       menuItems: [
+        ...confirmItems,
         new MenuItemProperty({ itemID: G2_MENU_ID.BACK_TO_MAP, itemName: '地図に戻る' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_RECORDING, itemName: '音声 開始/停止' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.CYCLE_BACKEND, itemName: 'AI切替' }),
@@ -502,6 +579,107 @@ export function buildModeSelectPagePayload(currentMode: TravelMode) {
     ],
     menuObject: new MenuContainerProperty({
       menuItems: [new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_MODE, itemName: '戻る' })],
+    }),
+  }
+}
+
+/** 秒数を「43分」「1時間5分」の短い表記にする（切り上げではなく四捨五入）。 */
+function formatDurationShort(seconds: number): string {
+  const minutes = Math.max(1, Math.round(seconds / 60))
+  if (minutes < 60) return `${minutes}分`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest === 0 ? `${hours}時間` : `${hours}時間${rest}分`
+}
+
+/**
+ * 候補ルート 1 件を G2 リスト・スマホ一覧共通の 1 行文字列にする。
+ *
+ * 例: `● 1: 43分 41.9km [高速/有料] 首都高速`（選択中）/ `2: 39分 36.0km 環状線`
+ *
+ * @param plan 候補ルート
+ * @param index 0 始まりの順位（表示は 1 始まり）
+ * @param isSelected 選択中なら先頭に `● ` を付ける
+ */
+export function formatRouteOptionLabel(plan: RoutePlan, index: number, isSelected: boolean): string {
+  const tags = [plan.hasHighway ? '高速' : '', plan.hasToll ? '有料' : ''].filter(Boolean)
+  const parts = [
+    `${isSelected ? '● ' : ''}${index + 1}: ${formatDurationShort(plan.durationSeconds)}`,
+    `${(plan.distanceMeters / 1000).toFixed(1)}km`,
+    tags.length > 0 ? `[${tags.join('/')}]` : '',
+    plan.summary ?? '',
+  ].filter((part) => part.length > 0)
+  return parts.join(' ')
+}
+
+/**
+ * 候補ルートの文字一覧画面（見出しテキスト + ルート行リスト）のコンテナ構成を返す。
+ *
+ * リストが唯一のイベント捕捉コンテナ（SDK 規約: 1 ページ 1 つ）。0 件のときも
+ * リストを空にできない（itemCount ≥ 1）ため案内文 1 行を出す。
+ *
+ * @param routes 候補ルート（先頭 {@link MAX_ROUTE_LIST_ITEMS} 件まで）
+ * @param selectedIndex 選択中の index
+ * @param options 高速・有料の回避設定（見出しに「あり/なし」で表示）
+ */
+export function buildRouteSelectPagePayload(
+  routes: readonly RoutePlan[],
+  selectedIndex: number,
+  options: RouteOptions,
+) {
+  const shown = routes.slice(0, MAX_ROUTE_LIST_ITEMS)
+  const itemName =
+    shown.length > 0
+      ? shown.map((plan, index) =>
+          formatRouteOptionLabel(plan, index, index === selectedIndex).slice(0, ROUTE_LABEL_MAX_CHARS),
+        )
+      : [ROUTE_LIST_EMPTY_LABEL]
+  const header =
+    shown.length > 0
+      ? `ルート候補 (高速:${options.avoidHighways ? 'なし' : 'あり'} 有料:${options.avoidTolls ? 'なし' : 'あり'})`
+      : 'ルート候補なし'
+  return {
+    containerTotalNum: 2,
+    textObject: [
+      new TextContainerProperty({
+        xPosition: 24,
+        yPosition: 12,
+        width: 528,
+        height: 36,
+        paddingLength: 2,
+        containerID: 30,
+        containerName: 'route-header',
+        content: header,
+        textColor: 3,
+        zOrderIndex: 1,
+        isEventCapture: 0,
+      }),
+    ],
+    listObject: [
+      new ListContainerProperty({
+        xPosition: 24,
+        yPosition: 56,
+        width: 528,
+        height: 216,
+        paddingLength: 4,
+        containerID: 31,
+        containerName: 'route-list',
+        itemContainer: new ListItemContainerProperty({
+          itemCount: itemName.length,
+          itemWidth: 520,
+          isItemSelectBorderEn: 1,
+          itemName,
+        }),
+        isEventCapture: 1,
+        zOrderIndex: 2,
+      }),
+    ],
+    menuObject: new MenuContainerProperty({
+      menuItems: [
+        new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_ROUTE, itemName: '戻る' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_HIGHWAY, itemName: '高速 切替' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_TOLL, itemName: '有料 切替' }),
+      ],
     }),
   }
 }
