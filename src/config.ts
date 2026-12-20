@@ -54,7 +54,8 @@ function readBuildEnv(): BuildEnvOverrides {
  * 既定のアプリ設定を生成する。
  *
  * - 地図 API は API キー不要で即動作する OpenStreetMap を既定とする。
- * - STT は Groq Whisper (`whisper-large-v3-turbo`) を既定とする。
+ * - STT は `auto`（Groq キー → Bridge URL → ブラウザ音声認識の順に自動選択）を既定とする。
+ * - AI バックエンドが未設定でもナビ専用ローカルモードで動くため、URL・キーは空のままでよい。
  * - xangi は最終 user メッセージのみ読む bridge 仕様に合わせて `inlineSystemContext: true` とする。
  *
  * @param envOverrides テストやビルド時注入の環境変数上書き
@@ -77,13 +78,13 @@ export function createDefaultConfig(envOverrides: BuildEnvOverrides = readBuildE
         inlineSystemContext: false,
       },
       custom: {
-        endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+        endpointUrl: DEFAULT_GROQ_CHAT_URL,
         apiKey: (envOverrides.VITE_GROQ_API_KEY ?? '').trim(),
         model: 'llama-3.3-70b-versatile',
         inlineSystemContext: false,
       },
     },
-    sttProvider: 'groq',
+    sttProvider: 'auto',
     groqApiKey: (envOverrides.VITE_GROQ_API_KEY ?? '').trim(),
     groqSttModel: 'whisper-large-v3-turbo',
     sttLanguage: 'ja',
@@ -153,7 +154,11 @@ export function mergeConfig(raw: unknown, base: AppConfig = createDefaultConfig(
     ['xangi', 'muse', 'custom'],
     base.activeBackend,
   )
-  const sttProvider = pickEnum<SttProvider>(obj.sttProvider, ['groq', 'bridge'], base.sttProvider)
+  const sttProvider = pickEnum<SttProvider>(
+    obj.sttProvider,
+    ['auto', 'groq', 'bridge', 'browser'],
+    base.sttProvider,
+  )
   const micSource = pickEnum<MicSource>(obj.micSource, ['glasses', 'phone'], base.micSource)
   const mapProvider = pickEnum<MapProvider>(obj.mapProvider, ['osm', 'google'], base.mapProvider)
   const travelMode = pickEnum<TravelMode>(
@@ -269,6 +274,35 @@ export async function hydrateConfigFromEvenStorage(
 /** 現在アクティブな AI バックエンド設定を返す。 */
 export function getActiveBackendProfile(config: AppConfig): BackendProfile {
   return config.backends[config.activeBackend]
+}
+
+/** `custom` プロファイルの既定 URL（Groq の OpenAI 互換エンドポイント）。 */
+export const DEFAULT_GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions'
+
+/**
+ * アクティブな AI バックエンドが実際に使える状態かを判定する。
+ *
+ * - `endpointUrl` が空なら未設定。
+ * - `custom` が既定の Groq URL のままで `apiKey` が空なら、認証できず必ず 401 になるため未設定扱い。
+ *   （xangi / Muse は Tailscale 内など無認証運用があり得るので、URL さえあれば設定済みとみなす）
+ *
+ * 未設定のときアプリは赤エラーにせず、ナビ専用のローカルモードで動作する。
+ *
+ * @param config アプリ設定
+ * @returns 設定済みなら true
+ */
+export function isBackendConfigured(config: AppConfig): boolean {
+  const profile = getActiveBackendProfile(config)
+  const url = profile.endpointUrl.trim()
+  if (!url) return false
+  if (
+    config.activeBackend === 'custom' &&
+    normalizeChatEndpointUrl(url) === DEFAULT_GROQ_CHAT_URL &&
+    !profile.apiKey.trim()
+  ) {
+    return false
+  }
+  return true
 }
 
 /** バックエンド種別の日本語表示名。 */

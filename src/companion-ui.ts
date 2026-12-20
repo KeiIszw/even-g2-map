@@ -4,10 +4,15 @@
  * 3 タブ構成（ナビ / トーク / 設定）を描画し、ユーザー操作をコールバック経由で
  * `src/main.ts` のアプリコントローラへ通知する。
  *
+ * ナビタブの HUD プレビューは G2 実機（576×288）と同じ 2:1 の黒枠に、実機座標の比率で
+ * 各領域を配置する。設定タブの各カードには、API 未設定時に実際に使われる既定動作を表示する。
+ *
  * 副作用: 指定ルート要素配下の DOM 構築とイベントリスナー登録を行う。
  */
-import { backendLabel } from './config.ts'
-import type { MapHudTexts } from './g2-ui.ts'
+import { backendLabel, isBackendConfigured } from './config.ts'
+import { MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
+import { resolveEffectiveMapProvider } from './maps.ts'
+import { effectiveSttLabel, resolveEffectiveSttProvider, type EffectiveSttProvider } from './stt.ts'
 import type {
   AppConfig,
   BackendPreset,
@@ -55,6 +60,8 @@ export interface CompanionViewState {
   isRecording: boolean
   isSimulating: boolean
   g2Connected: boolean
+  /** ブラウザ音声認識（Web Speech API）が使えるか。 */
+  browserSpeechSupported: boolean
 }
 
 /** Companion UI の操作参照ハンドル。 */
@@ -94,13 +101,11 @@ export function mountCompanionUi(
 
       <!-- ナビ / 地図タブ -->
       <section id="panel-nav" class="panel active">
-        <div class="hud-preview">
-          <canvas id="map-preview" width="288" height="288"></canvas>
-          <div class="hud-text-pane">
-            <div id="hud-header" class="hud-header"></div>
-            <div id="hud-turn" class="hud-turn"></div>
-            <div id="hud-footer" class="hud-footer"></div>
-          </div>
+        <div class="hud-preview" aria-label="G2 HUD プレビュー（576×288）">
+          <div id="hud-turn" class="hud-zone hud-turn" style="${hudZoneStyle(MAP_HUD_LAYOUT.turn)}"></div>
+          <div id="hud-status" class="hud-zone hud-status" style="${hudZoneStyle(MAP_HUD_LAYOUT.status)}"></div>
+          <div id="hud-footer" class="hud-zone hud-footer" style="${hudZoneStyle(MAP_HUD_LAYOUT.footer)}"></div>
+          <canvas id="map-preview" class="hud-zone hud-map" width="160" height="124" style="${hudZoneStyle(MAP_HUD_LAYOUT.map)}"></canvas>
         </div>
 
         <div class="card">
@@ -161,6 +166,7 @@ export function mountCompanionUi(
         <form id="settings-form">
           <div class="card">
             <div class="card-title">AI バックエンド設定 (xangi / Muse / カスタム)</div>
+            <p id="effective-backend" class="effective-badge"></p>
             <div class="field">
               <label for="cfg-active-backend">使用するバックエンド</label>
               <select id="cfg-active-backend">
@@ -199,11 +205,14 @@ export function mountCompanionUi(
 
           <div class="card">
             <div class="card-title">音声認識 (STT) 設定</div>
+            <p id="effective-stt" class="effective-badge"></p>
             <div class="field">
               <label for="cfg-stt-provider">STT プロバイダ</label>
               <select id="cfg-stt-provider">
-                <option value="groq">Groq Whisper API (既定・推奨)</option>
+                <option value="auto">自動 (既定: Groq → Bridge → ブラウザ音声認識)</option>
+                <option value="groq">Groq Whisper API (推奨)</option>
                 <option value="bridge">xangi-even-g2 Bridge (/stt)</option>
+                <option value="browser">ブラウザ音声認識 (APIキー不要)</option>
               </select>
             </div>
 
@@ -243,6 +252,7 @@ export function mountCompanionUi(
 
           <div class="card">
             <div class="card-title">地図 API 設定</div>
+            <p id="effective-map" class="effective-badge"></p>
             <div class="field">
               <label for="cfg-map-provider">地図・ルートプロバイダ</label>
               <select id="cfg-map-provider">
@@ -278,7 +288,10 @@ export function mountCompanionUi(
   const previewCanvas = q<HTMLCanvasElement>('#map-preview')
   const statusPill = q<HTMLSpanElement>('#status-pill')
   const bannerEl = q<HTMLDivElement>('#banner')
-  const hudHeader = q<HTMLDivElement>('#hud-header')
+  const hudStatus = q<HTMLDivElement>('#hud-status')
+  const effectiveBackendEl = q<HTMLParagraphElement>('#effective-backend')
+  const effectiveSttEl = q<HTMLParagraphElement>('#effective-stt')
+  const effectiveMapEl = q<HTMLParagraphElement>('#effective-map')
   const hudTurn = q<HTMLDivElement>('#hud-turn')
   const hudFooter = q<HTMLDivElement>('#hud-footer')
   const searchForm = q<HTMLFormElement>('#search-form')
@@ -406,8 +419,9 @@ export function mountCompanionUi(
   }
 
   const syncSttVisibility = (provider: SttProvider) => {
-    sttGroqGroup.style.display = provider === 'groq' ? 'block' : 'none'
-    sttBridgeGroup.style.display = provider === 'bridge' ? 'block' : 'none'
+    // auto では Groq キーと Bridge URL の両方を入力できるよう、両グループを出す
+    sttGroqGroup.style.display = provider === 'groq' || provider === 'auto' ? 'block' : 'none'
+    sttBridgeGroup.style.display = provider === 'bridge' || provider === 'auto' ? 'block' : 'none'
   }
 
   cfgActiveBackend.addEventListener('change', () => {
@@ -472,7 +486,7 @@ export function mountCompanionUi(
       bannerEl.style.display = 'none'
     }
 
-    hudHeader.textContent = state.hudTexts.header
+    hudStatus.textContent = state.hudTexts.status
     hudTurn.textContent = state.hudTexts.turn
     hudFooter.textContent = state.hudTexts.footer
 
@@ -510,12 +524,33 @@ export function mountCompanionUi(
 
     // トーク画面
     talkBackendLabel.textContent = backendLabel(state.config.activeBackend)
+    const sttProvider = resolveEffectiveSttProvider(state.config, state.browserSpeechSupported)
+    // G2 未接続でもブラウザ音声認識が実効 STT なら、スマホ/ブラウザのマイクで音声入力できる
+    const canUseVoice = state.g2Connected || sttProvider === 'browser'
     voiceRecBtn.textContent = state.isRecording
-      ? '録音を停止して送信'
-      : state.g2Connected
-        ? '音声録音を開始 (G2/Phone)'
-        : '音声録音 (G2接続時のみ)'
-    voiceRecBtn.disabled = !state.g2Connected && !state.isRecording
+      ? sttProvider === 'browser'
+        ? '聞き取り中…（話してください）'
+        : '録音を停止して送信'
+      : sttProvider === 'browser'
+        ? '音声入力 (ブラウザ音声認識)'
+        : state.g2Connected
+          ? '音声録音を開始 (G2/Phone)'
+          : '音声入力 (G2接続 または STT設定が必要)'
+    voiceRecBtn.disabled = !canUseVoice && !state.isRecording
+    // 聞き取りは無音で自動終了するため、ブラウザ音声認識中は停止ボタンとして使わせない
+    if (state.isRecording && sttProvider === 'browser') voiceRecBtn.disabled = true
+
+    // 設定カードの実効動作バッジ（未設定でも何が使われるかを示す）
+    effectiveBackendEl.textContent = isBackendConfigured(state.config)
+      ? `使用中: ${backendLabel(state.config.activeBackend)}`
+      : 'デフォルト: ナビ専用ローカル（場所名・「〇〇まで車で」で案内。雑談は xangi / Muse 設定後）'
+    effectiveSttEl.textContent = describeEffectiveStt(state.config.sttProvider, sttProvider)
+    effectiveMapEl.textContent =
+      resolveEffectiveMapProvider(state.config) === 'google'
+        ? '使用中: Google Maps'
+        : state.config.mapProvider === 'google'
+          ? 'デフォルト: OpenStreetMap (無料) — Google API キー未入力のため自動フォールバック中'
+          : 'デフォルト: OpenStreetMap (無料・APIキー不要)'
 
     chatLog.innerHTML = ''
     if (state.chatHistory.length === 0) {
@@ -558,4 +593,26 @@ export function mountCompanionUi(
     syncState,
     syncSettingsForm,
   }
+}
+
+/**
+ * G2 実機座標（576×288）の領域を、プレビュー枠に対する % 指定の絶対配置スタイルへ変換する。
+ * 実機と同じ比率で並べることで、中央の前方視界が空いていることを画面上で確認できる。
+ */
+function hudZoneStyle(rect: { x: number; y: number; width: number; height: number }): string {
+  const pct = (value: number, total: number) => `${((value / total) * 100).toFixed(3)}%`
+  return `left:${pct(rect.x, 576)};top:${pct(rect.y, 288)};width:${pct(rect.width, 576)};height:${pct(rect.height, 288)};`
+}
+
+/** 設定カードに出す実効 STT の説明文。auto 選択時の自動解決結果もここで明示する。 */
+function describeEffectiveStt(configured: SttProvider, effective: EffectiveSttProvider): string {
+  if (effective === 'none') {
+    return '未設定: このブラウザは音声認識に非対応です。Groq API キーを入力してください'
+  }
+  if (effective === 'browser') {
+    return configured === 'auto'
+      ? 'デフォルト: ブラウザ音声認識（APIキー不要）'
+      : '使用中: ブラウザ音声認識'
+  }
+  return `使用中: ${effectiveSttLabel(effective)}${configured === 'auto' ? ' (自動選択)' : ''}`
 }

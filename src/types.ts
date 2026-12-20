@@ -14,8 +14,11 @@ export type MapProvider = 'osm' | 'google'
 /** AI 会話バックエンドのプロファイル識別子。 */
 export type BackendPreset = 'xangi' | 'muse' | 'custom'
 
-/** 音声認識（STT）プロバイダ。既定はブラウザから直接呼べる Groq Whisper API。 */
-export type SttProvider = 'groq' | 'bridge'
+/**
+ * 音声認識（STT）プロバイダ。既定は `auto`（設定済みの認証情報から自動選択）。
+ * `auto` は Groq キー → Bridge URL → ブラウザ音声認識の順に使える手段を選ぶ。
+ */
+export type SttProvider = 'auto' | 'groq' | 'bridge' | 'browser'
 
 /** 音声入力に使用するマイク種別。 */
 export type MicSource = 'glasses' | 'phone'

@@ -251,6 +251,66 @@ export function parseDirectVoiceCommand(utterance: string): NavIntent | undefine
   return undefined
 }
 
+/** 目的地とみなす発話の最大文字数。これを超える長文は雑談・相談の可能性が高い。 */
+const DEFAULT_NAV_MAX_CHARS = 24
+
+/** 目的地とみなす発話の最小文字数（1 文字の相槌「はい」等を除外する）。 */
+const DEFAULT_NAV_MIN_CHARS = 2
+
+/**
+ * AI バックエンド未設定時の「ナビ専用デフォルトモード」用の発話解析。
+ *
+ * まず `parseDirectVoiceCommand` の明確な命令を採用し、それに当たらない場合でも、
+ * 短くて疑問・挨拶・依頼文でない発話（「東京駅」「近くのコンビニ」）は場所名とみなして
+ * 目的地検索へ繋げる。誤爆（雑談を地名検索してしまう）より取りこぼしの方が害が小さいため、
+ * 疑問語・疑問文末・挨拶・助詞で終わる文は除外する。
+ *
+ * 例:
+ * - "東京駅" -> { action: 'navigate', destination: '東京駅' }
+ * - "近くのコンビニ" -> { action: 'navigate', destination: '近くのコンビニ' }
+ * - "今日の天気は？" -> undefined
+ * - "こんにちは" -> undefined
+ *
+ * @param utterance ユーザーのテキスト発話
+ * @returns 目的地/移動変更/終了として扱える NavIntent。雑談・質問なら undefined
+ */
+export function parseDefaultNavFallback(utterance: string): NavIntent | undefined {
+  const direct = parseDirectVoiceCommand(utterance)
+  if (direct) return direct
+
+  const raw = utterance.trim()
+  // 末尾の句読点を除いた本文。疑問符付きは疑問文として扱うため、除去前に判定する
+  if (/[？?]\s*$/.test(raw)) return undefined
+  const cleaned = raw.replace(/[。、！!\s]+$/g, '').trim()
+  if (cleaned.length < DEFAULT_NAV_MIN_CHARS || cleaned.length > DEFAULT_NAV_MAX_CHARS) {
+    return undefined
+  }
+  // 改行や文を区切る句読点を含むものは複文＝会話とみなす
+  if (/[\n。、]/.test(cleaned)) return undefined
+  // 疑問文末（「〜ですか」「〜教えて」等）・依頼/断り・挨拶は場所名ではない
+  if (
+    /(か|ですか|ますか|でしょうか|かな|教えて|ください|下さい|ありがとう|お願い|お願いします|です|ます|でした|ました|だよ|ですね|だね)$/.test(
+      cleaned,
+    )
+  ) {
+    return undefined
+  }
+  if (
+    /^(こんにちは|こんばんは|おはよう|はい|いいえ|ありがとう|了解|ok|okay|hello|hi|テスト|test|ヘルプ|help)/i.test(
+      cleaned,
+    )
+  ) {
+    return undefined
+  }
+  // 疑問詞を含む発話（「今日の天気は」「なんで〜」）は場所名ではない
+  if (/(何|なに|なぜ|どう|どこ|いつ|だれ|誰|いくつ|どれ|天気|ニュース|意味)/.test(cleaned)) {
+    return undefined
+  }
+  if (isPronounOnly(cleaned)) return undefined
+
+  return { action: 'navigate', destination: cleaned }
+}
+
 /** 日本語テキストから移動手段キーワードを検出する。 */
 export function detectTravelModeFromText(text: string): TravelMode | undefined {
   if (/(公共交通|電車|バス|地下鉄|列車|乗換|乗り換え|transit)/i.test(text)) return 'transit'

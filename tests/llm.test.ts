@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDefaultConfig } from '../src/config.ts'
 import {
+  parseDefaultNavFallback,
   parseDirectVoiceCommand,
   parseNavIntentFromReply,
   sendChatMessage,
@@ -100,4 +101,35 @@ test('sendChatMessage uses inline context for xangi preset and system role for m
   assert.equal(museMessages[0].role, 'system')
   assert.equal(museMessages[1].role, 'user')
   assert.equal(museMessages[2].role, 'user')
+})
+
+test('parseDefaultNavFallback treats bare place names as navigate destinations', () => {
+  assert.deepEqual(parseDefaultNavFallback('東京駅'), { action: 'navigate', destination: '東京駅' })
+  assert.deepEqual(parseDefaultNavFallback('渋谷駅。'), { action: 'navigate', destination: '渋谷駅' })
+  assert.deepEqual(parseDefaultNavFallback('近くのコンビニ'), {
+    action: 'navigate',
+    destination: '近くのコンビニ',
+  })
+})
+
+test('parseDefaultNavFallback prefers explicit commands from parseDirectVoiceCommand', () => {
+  assert.deepEqual(parseDefaultNavFallback('東京駅まで車で行きたい'), {
+    action: 'navigate',
+    destination: '東京駅',
+    mode: 'driving',
+  })
+  assert.deepEqual(parseDefaultNavFallback('ナビ終了'), { action: 'stop' })
+})
+
+test('parseDefaultNavFallback ignores questions, greetings and long chatter', () => {
+  assert.equal(parseDefaultNavFallback('今日の天気は？'), undefined)
+  assert.equal(parseDefaultNavFallback('おすすめのラーメン屋を教えて'), undefined)
+  assert.equal(parseDefaultNavFallback('これは何ですか'), undefined)
+  assert.equal(parseDefaultNavFallback('こんにちは'), undefined)
+  assert.equal(parseDefaultNavFallback('はい'), undefined)
+  assert.equal(parseDefaultNavFallback(''), undefined)
+  assert.equal(
+    parseDefaultNavFallback('昨日友達と話していたんだけど最近の仕事が忙しくて困っている'),
+    undefined,
+  )
 })

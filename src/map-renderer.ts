@@ -1,14 +1,17 @@
 /**
- * 純正 Navigate 風の黒背景・4bit グレースケール地図レンダラー。
+ * 純正 Navigate 風の黒背景・4bit グレースケール地図レンダラー（右下コンパクト版）。
  *
  * Even G2 の Micro-LED ディスプレイは黒（輝度 0）が透過し、白（輝度 255）が最大輝度の
- * 緑発光になる。本モジュールはオフスクリーン Canvas（288×288 px）に以下を描画する:
+ * 緑発光になる。運転中の前方視界を妨げないよう、地図は右下の 160×124 px だけに描く。
+ * 本モジュールはオフスクリーン Canvas（160×124 px）に以下を描画する:
  * 1. ラベルなしダーク道路地図タイル（既定: OSM ベース CartoDB Dark Matter No Labels、
  *    設定時: Google Static Maps ダークスタイル）をヘディングアップまたはノースアップで回転描画
  * 2. 黒背景クリップ＋道路強調の輝度補正（視界を遮らない純正 HUD トーン）
  * 3. 高輝度のルートポリライン（公共交通機関区間は破線＋駅印）・次ターン強調・目的地ピン
  * 4. 現在地ナビ矢印（進行方向上向き時は画面やや下に配置し前方視界を確保）・コンパス・スケールバー
- * 5. Even Hub SDK の画像コンテナ上限（288×144）に合わせ、上下 2 枚の 4bit グレースケール PNG へ分割出力
+ * 5. 画像コンテナ 1 枚（160×124。SDK 上限 288×144 以内）へ送る 4bit グレースケール PNG を 1 枚出力
+ *
+ * 画像 1 枚にしたのは、BLE 転送量を旧 2 枚構成（288×288）の 1/4 以下にして更新遅延を減らすため。
  *
  * 副作用: 地図タイルの画像取得（HTTPS GET）およびオフスクリーン Canvas の生成を行う。
  */
@@ -17,14 +20,27 @@ import { buildGoogleStaticMapUrl } from './maps-google.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
 import type { AppConfig, GeoFix, LatLng, NavProgress, RoutePlan } from './types.ts'
 
-/** G2 左半分のミニマップ全体サイズ（幅 288 × 高さ 288、上下 2 枚の 288×144 に分割）。 */
-export const MAP_CANVAS_WIDTH = 288
-export const MAP_CANVAS_HEIGHT = 288
-export const MAP_TILE_SLICE_HEIGHT = 144
+/** G2 右下ミニマップのサイズ（幅 160 × 高さ 124）。純正 Navigate 風の小型表示。 */
+export const MAP_CANVAS_WIDTH = 160
+export const MAP_CANVAS_HEIGHT = 124
 
-/** ヘディングアップ時の自車/歩行者マーカー縦位置（前方を広く見るため中央より下へ寄せる）。 */
-const HEADING_UP_ANCHOR_Y = 194
-const NORTH_UP_ANCHOR_Y = 144
+/** 現在地マーカーの横位置（キャンバス中央）。 */
+const ANCHOR_X = MAP_CANVAS_WIDTH / 2
+
+/**
+ * ヘディングアップ時の現在地マーカー縦位置。
+ * 小さい地図でも進行方向（上側）を広く見せるため、中央(62)より下の 86 へ寄せる。
+ */
+const HEADING_UP_ANCHOR_Y = 86
+/** ノースアップ時は全方位を均等に見るためキャンバス中央に置く。 */
+const NORTH_UP_ANCHOR_Y = 62
+
+/** 四隅の L 字コーナーマークの長さ(px)と色。外周のフル枠は圧迫感があるため使わない。 */
+const CORNER_MARK_LENGTH = 8
+const CORNER_MARK_COLOR = '#555555'
+
+/** Google Static Maps の取得サイズ(px)。160×124 を回転しても覆える最小限に抑えた。 */
+const GOOGLE_STATIC_TILE_SIZE = 260
 
 /** タイルキャッシュの最大保持枚数（メモリ肥大防止）。 */
 const MAX_CACHED_TILES = 64
@@ -38,12 +54,10 @@ export interface MapRenderInput {
   config: AppConfig
 }
 
-/** G2 へ送る上下 2 分割 PNG バイト列と、スマホ画面確認用の緑発光プレビュー出力。 */
-export interface RenderedMapFrames {
-  topPng: Uint8Array
-  bottomPng: Uint8Array
-  topHash: number
-  bottomHash: number
+/** G2 へ送る 1 枚の PNG バイト列と、差分送信判定用ハッシュ。 */
+export interface RenderedMapFrame {
+  png: Uint8Array
+  hash: number
 }
 
 /** CartoDB Dark Matter No Labels のサブドメインをタイル座標で分散する。 */
@@ -54,15 +68,11 @@ function cartoDarkTileUrl(z: number, x: number, y: number): string {
 }
 
 /**
- * Even G2 用ミニマップをオフスクリーン Canvas で描画し、上下 2 枚の PNG へ切り出すクラス。
+ * Even G2 用ミニマップをオフスクリーン Canvas で描画し、PNG 1 枚へエンコードするクラス。
  */
 export class G2MapRenderer {
   private readonly masterCanvas: HTMLCanvasElement
   private readonly masterCtx: CanvasRenderingContext2D
-  private readonly topCanvas: HTMLCanvasElement
-  private readonly topCtx: CanvasRenderingContext2D
-  private readonly bottomCanvas: HTMLCanvasElement
-  private readonly bottomCtx: CanvasRenderingContext2D
 
   private readonly tileCache = new Map<string, HTMLImageElement>()
   private readonly inflightTiles = new Set<string>()
@@ -77,28 +87,24 @@ export class G2MapRenderer {
 
     this.masterCanvas = createCanvas(MAP_CANVAS_WIDTH, MAP_CANVAS_HEIGHT)
     this.masterCtx = requireContext2D(this.masterCanvas)
-    this.topCanvas = createCanvas(MAP_CANVAS_WIDTH, MAP_TILE_SLICE_HEIGHT)
-    this.topCtx = requireContext2D(this.topCanvas)
-    this.bottomCanvas = createCanvas(MAP_CANVAS_WIDTH, MAP_TILE_SLICE_HEIGHT)
-    this.bottomCtx = requireContext2D(this.bottomCanvas)
   }
 
   /**
-   * 現在のナビ状態を 288×288 の G2 向けモノクロ地図として描画し、
-   * G2 送信用の上下 PNG とプレビュー Canvas 更新を行う。
+   * 現在のナビ状態を 160×124 の G2 向けモノクロ地図として描画し、
+   * G2 送信用 PNG とプレビュー Canvas 更新を行う。
    *
    * @param input 現在地・方位・ルート・設定
    * @param previewCanvas スマホ画面に緑発光プレビューを映す対象 Canvas（省略可）
-   * @returns 上下 2 分割 PNG バイト列と差分判定ハッシュ
+   * @returns PNG バイト列と差分判定ハッシュ
    */
   async render(
     input: MapRenderInput,
     previewCanvas?: HTMLCanvasElement | null,
-  ): Promise<RenderedMapFrames> {
+  ): Promise<RenderedMapFrame> {
     const ctx = this.masterCtx
     const { fix, headingDeg, route, progress, config } = input
     const zoom = config.zoom
-    const anchorX = MAP_CANVAS_WIDTH / 2
+    const anchorX = ANCHOR_X
     const anchorY = config.orientation === 'heading-up' ? HEADING_UP_ANCHOR_Y : NORTH_UP_ANCHOR_Y
     const rotationRad = config.orientation === 'heading-up' ? (-headingDeg * Math.PI) / 180 : 0
     const centerWorld = latLngToWorldPixel(fix, zoom)
@@ -135,10 +141,10 @@ export class G2MapRenderer {
       config.orientation === 'heading-up' ? 0 : (headingDeg * Math.PI) / 180
     this.drawUserChevron(ctx, anchorX, anchorY, arrowAngleRad)
 
-    // 6. 方位コンパス・スケールバー・外周フレーム
+    // 6. 方位コンパス・スケールバー・四隅コーナーマーク
     this.drawCompass(ctx, rotationRad)
     this.drawScaleBar(ctx, fix.lat, zoom)
-    this.drawFrameBorder(ctx)
+    this.drawCornerMarks(ctx)
     ctx.restore()
 
     // 7. 全体を 4bit グレースケール（16 階調）へ量子化
@@ -149,43 +155,9 @@ export class G2MapRenderer {
       renderGreenHudPreview(this.masterCanvas, previewCanvas)
     }
 
-    // 9. 上下 288×144 へ分割し PNG バイト列とハッシュを生成
-    this.topCtx.clearRect(0, 0, MAP_CANVAS_WIDTH, MAP_TILE_SLICE_HEIGHT)
-    this.topCtx.drawImage(
-      this.masterCanvas,
-      0,
-      0,
-      MAP_CANVAS_WIDTH,
-      MAP_TILE_SLICE_HEIGHT,
-      0,
-      0,
-      MAP_CANVAS_WIDTH,
-      MAP_TILE_SLICE_HEIGHT,
-    )
-    this.bottomCtx.clearRect(0, 0, MAP_CANVAS_WIDTH, MAP_TILE_SLICE_HEIGHT)
-    this.bottomCtx.drawImage(
-      this.masterCanvas,
-      0,
-      MAP_TILE_SLICE_HEIGHT,
-      MAP_CANVAS_WIDTH,
-      MAP_TILE_SLICE_HEIGHT,
-      0,
-      0,
-      MAP_CANVAS_WIDTH,
-      MAP_TILE_SLICE_HEIGHT,
-    )
-
-    const [topPng, bottomPng] = await Promise.all([
-      canvasToPngBytes(this.topCanvas),
-      canvasToPngBytes(this.bottomCanvas),
-    ])
-
-    return {
-      topPng,
-      bottomPng,
-      topHash: fnv1a32(topPng),
-      bottomHash: fnv1a32(bottomPng),
-    }
+    // 9. PNG へエンコードしてハッシュを生成
+    const png = await canvasToPngBytes(this.masterCanvas)
+    return { png, hash: fnv1a32(png) }
   }
 
   /** OSM ダークタイルまたは Google Static Maps 画像を描画し、未取得タイルは非同期読込を開始する。 */
@@ -211,14 +183,14 @@ export class G2MapRenderer {
         const snapWorld = latLngToWorldPixel({ lat: snapLat, lng: snapLng }, zoom)
         const dx = snapWorld.x - centerWorld.x
         const dy = snapWorld.y - centerWorld.y
-        const staticSize = 420
+        const staticSize = GOOGLE_STATIC_TILE_SIZE
         ctx.drawImage(cached, dx - staticSize / 2, dy - staticSize / 2, staticSize, staticSize)
         return true
       }
       const url = buildGoogleStaticMapUrl(
         { lat: snapLat, lng: snapLng },
         zoom,
-        420,
+        GOOGLE_STATIC_TILE_SIZE,
         config.googleMapsApiKey,
       )
       this.requestTile(key, url)
@@ -256,15 +228,15 @@ export class G2MapRenderer {
   private drawFallbackGrid(ctx: CanvasRenderingContext2D): void {
     ctx.strokeStyle = '#333333'
     ctx.lineWidth = 1
-    const step = 48
-    for (let v = -240; v <= 240; v += step) {
+    const step = 32
+    for (let v = -160; v <= 160; v += step) {
       ctx.beginPath()
-      ctx.moveTo(v, -240)
-      ctx.lineTo(v, 240)
+      ctx.moveTo(v, -160)
+      ctx.lineTo(v, 160)
       ctx.stroke()
       ctx.beginPath()
-      ctx.moveTo(-240, v)
-      ctx.lineTo(240, v)
+      ctx.moveTo(-160, v)
+      ctx.lineTo(160, v)
       ctx.stroke()
     }
   }
@@ -289,12 +261,12 @@ export class G2MapRenderer {
       ctx.lineJoin = 'round'
 
       ctx.strokeStyle = '#000000'
-      ctx.lineWidth = 8
+      ctx.lineWidth = 5
       tracePolyline(ctx, projected)
       ctx.stroke()
 
       ctx.strokeStyle = '#ffffff'
-      ctx.lineWidth = 4.5
+      ctx.lineWidth = 3
       tracePolyline(ctx, projected)
       ctx.stroke()
     }
@@ -306,8 +278,8 @@ export class G2MapRenderer {
         const pts = step.polyline.map(project)
         ctx.save()
         ctx.strokeStyle = '#000000'
-        ctx.lineWidth = 5
-        ctx.setLineDash([6, 6])
+        ctx.lineWidth = 4
+        ctx.setLineDash([5, 5])
         tracePolyline(ctx, pts)
         ctx.stroke()
         ctx.restore()
@@ -316,10 +288,10 @@ export class G2MapRenderer {
       const arr = project(step.endLocation)
       for (const stop of [dep, arr]) {
         ctx.fillStyle = '#000000'
-        ctx.fillRect(stop.x - 5, stop.y - 5, 10, 10)
+        ctx.fillRect(stop.x - 4, stop.y - 4, 8, 8)
         ctx.strokeStyle = '#ffffff'
-        ctx.lineWidth = 2
-        ctx.strokeRect(stop.x - 4, stop.y - 4, 8, 8)
+        ctx.lineWidth = 1.5
+        ctx.strokeRect(stop.x - 3, stop.y - 3, 6, 6)
       }
     }
 
@@ -329,12 +301,12 @@ export class G2MapRenderer {
       const turnPt = project(activeStep.endLocation)
       ctx.fillStyle = '#000000'
       ctx.beginPath()
-      ctx.arc(turnPt.x, turnPt.y, 7, 0, Math.PI * 2)
+      ctx.arc(turnPt.x, turnPt.y, 5.5, 0, Math.PI * 2)
       ctx.fill()
       ctx.strokeStyle = '#ffffff'
-      ctx.lineWidth = 2.5
+      ctx.lineWidth = 2
       ctx.beginPath()
-      ctx.arc(turnPt.x, turnPt.y, 6, 0, Math.PI * 2)
+      ctx.arc(turnPt.x, turnPt.y, 4.5, 0, Math.PI * 2)
       ctx.stroke()
     }
 
@@ -342,16 +314,16 @@ export class G2MapRenderer {
     const destPt = project(route.destination.location)
     ctx.fillStyle = '#000000'
     ctx.beginPath()
-    ctx.arc(destPt.x, destPt.y, 9, 0, Math.PI * 2)
+    ctx.arc(destPt.x, destPt.y, 7, 0, Math.PI * 2)
     ctx.fill()
     ctx.strokeStyle = '#ffffff'
-    ctx.lineWidth = 2.5
+    ctx.lineWidth = 2
     ctx.beginPath()
-    ctx.arc(destPt.x, destPt.y, 8, 0, Math.PI * 2)
+    ctx.arc(destPt.x, destPt.y, 6, 0, Math.PI * 2)
     ctx.stroke()
     ctx.fillStyle = '#ffffff'
     ctx.beginPath()
-    ctx.arc(destPt.x, destPt.y, 3.5, 0, Math.PI * 2)
+    ctx.arc(destPt.x, destPt.y, 2.5, 0, Math.PI * 2)
     ctx.fill()
   }
 
@@ -368,43 +340,43 @@ export class G2MapRenderer {
 
     // 周囲の視認性を保つ黒ハロー
     ctx.beginPath()
-    ctx.moveTo(0, -15)
-    ctx.lineTo(11, 12)
-    ctx.lineTo(0, 6)
-    ctx.lineTo(-11, 12)
+    ctx.moveTo(0, -11)
+    ctx.lineTo(8, 9)
+    ctx.lineTo(0, 4.5)
+    ctx.lineTo(-8, 9)
     ctx.closePath()
     ctx.fillStyle = '#000000'
-    ctx.lineWidth = 4
+    ctx.lineWidth = 3
     ctx.strokeStyle = '#000000'
     ctx.stroke()
     ctx.fill()
 
     // 白発光本体
     ctx.beginPath()
-    ctx.moveTo(0, -12)
-    ctx.lineTo(9, 10)
-    ctx.lineTo(0, 5)
-    ctx.lineTo(-9, 10)
+    ctx.moveTo(0, -9)
+    ctx.lineTo(6.5, 7.5)
+    ctx.lineTo(0, 3.5)
+    ctx.lineTo(-6.5, 7.5)
     ctx.closePath()
     ctx.fillStyle = '#ffffff'
     ctx.fill()
     ctx.restore()
   }
 
-  /** 左上に北方位を示すコンパクトなコンパスを描く。 */
+  /** 左上に北方位を示す極小コンパス（半径 9px）を描く。 */
   private drawCompass(ctx: CanvasRenderingContext2D, rotationRad: number): void {
-    const cx = 24
-    const cy = 24
-    const r = 14
+    const cx = 17
+    const cy = 17
+    const r = 9
 
     ctx.save()
     ctx.fillStyle = '#000000'
     ctx.beginPath()
-    ctx.arc(cx, cy, r + 2, 0, Math.PI * 2)
+    ctx.arc(cx, cy, r + 1.5, 0, Math.PI * 2)
     ctx.fill()
 
     ctx.strokeStyle = '#999999'
-    ctx.lineWidth = 1.5
+    ctx.lineWidth = 1
     ctx.beginPath()
     ctx.arc(cx, cy, r, 0, Math.PI * 2)
     ctx.stroke()
@@ -413,67 +385,86 @@ export class G2MapRenderer {
     ctx.rotate(rotationRad)
     ctx.fillStyle = '#ffffff'
     ctx.beginPath()
-    ctx.moveTo(0, -11)
-    ctx.lineTo(4, -2)
-    ctx.lineTo(-4, -2)
+    ctx.moveTo(0, -7)
+    ctx.lineTo(2.8, -1)
+    ctx.lineTo(-2.8, -1)
     ctx.closePath()
     ctx.fill()
 
     ctx.fillStyle = '#777777'
     ctx.beginPath()
-    ctx.moveTo(0, 11)
-    ctx.lineTo(3, 2)
-    ctx.lineTo(-3, 2)
+    ctx.moveTo(0, 7)
+    ctx.lineTo(2, 1)
+    ctx.lineTo(-2, 1)
     ctx.closePath()
     ctx.fill()
     ctx.restore()
   }
 
-  /** 右下に現在ズームに応じた地上距離スケールバーを描く。 */
+  /**
+   * 左下に現在ズームに応じた地上距離スケールバーを描く。
+   * 右下は現在地マーカーと進行方向の視線が集まるため避け、左下に置く。
+   */
   private drawScaleBar(ctx: CanvasRenderingContext2D, lat: number, zoom: number): void {
     const mpp = metersPerPixel(lat, zoom)
     const candidates = [20, 50, 100, 200, 500, 1000, 2000]
+    // 160px 幅に収まるよう、バー長は 20〜56px の範囲で最初に合う候補を採る
     let chosenMeters = 100
     for (const c of candidates) {
       const px = c / mpp
-      if (px >= 34 && px <= 88) {
+      if (px >= 20 && px <= 56) {
         chosenMeters = c
         break
       }
     }
-    const barPx = Math.max(28, Math.min(92, Math.round(chosenMeters / mpp)))
+    const barPx = Math.max(16, Math.min(60, Math.round(chosenMeters / mpp)))
     const label = chosenMeters >= 1000 ? `${chosenMeters / 1000}km` : `${chosenMeters}m`
 
-    const rightX = MAP_CANVAS_WIDTH - 10
-    const baseY = MAP_CANVAS_HEIGHT - 10
-    const leftX = rightX - barPx
+    const leftX = 12
+    const baseY = MAP_CANVAS_HEIGHT - 8
+    const rightX = leftX + barPx
 
     ctx.save()
     ctx.fillStyle = '#000000'
-    ctx.fillRect(leftX - 4, baseY - 17, barPx + 8, 21)
+    ctx.fillRect(leftX - 3, baseY - 14, Math.max(barPx, 28) + 6, 18)
 
     ctx.strokeStyle = '#dddddd'
-    ctx.lineWidth = 2
+    ctx.lineWidth = 1.5
     ctx.beginPath()
-    ctx.moveTo(leftX, baseY - 4)
+    ctx.moveTo(leftX, baseY - 3)
     ctx.lineTo(leftX, baseY)
     ctx.lineTo(rightX, baseY)
-    ctx.lineTo(rightX, baseY - 4)
+    ctx.lineTo(rightX, baseY - 3)
     ctx.stroke()
 
     ctx.fillStyle = '#dddddd'
-    ctx.font = 'bold 11px monospace'
-    ctx.textAlign = 'right'
-    ctx.fillText(label, rightX, baseY - 6)
+    ctx.font = 'bold 9px monospace'
+    ctx.textAlign = 'left'
+    ctx.fillText(label, leftX, baseY - 5)
     ctx.restore()
   }
 
-  /** マップ領域の右端・外周に控えめな境界線を描く。 */
-  private drawFrameBorder(ctx: CanvasRenderingContext2D): void {
+  /** 四隅に控えめな L 字マークだけを描く（フル枠は視界を圧迫するため廃止）。 */
+  private drawCornerMarks(ctx: CanvasRenderingContext2D): void {
+    const w = MAP_CANVAS_WIDTH
+    const h = MAP_CANVAS_HEIGHT
+    const len = CORNER_MARK_LENGTH
     ctx.save()
-    ctx.strokeStyle = '#555555'
+    ctx.strokeStyle = CORNER_MARK_COLOR
     ctx.lineWidth = 1
-    ctx.strokeRect(0.5, 0.5, MAP_CANVAS_WIDTH - 1, MAP_CANVAS_HEIGHT - 1)
+    ctx.beginPath()
+    // 各角の「縦棒 + 横棒」。0.5 ずらして 1px 線をにじませない
+    for (const [cx, cy, dx, dy] of [
+      [0.5, 0.5, 1, 1],
+      [w - 0.5, 0.5, -1, 1],
+      [0.5, h - 0.5, 1, -1],
+      [w - 0.5, h - 0.5, -1, -1],
+    ] as const) {
+      ctx.moveTo(cx, cy + dy * len)
+      ctx.lineTo(cx, cy)
+      ctx.lineTo(cx + dx * len, cy)
+    }
+    ctx.stroke()
     ctx.restore()
   }
 

@@ -20,8 +20,8 @@ import {
 import { mountCompanionUi, type CompanionUiHandle } from './companion-ui.ts'
 import {
   backendLabel,
-  getActiveBackendProfile,
   hydrateConfigFromEvenStorage,
+  isBackendConfigured,
   loadConfig,
   MAX_MAP_ZOOM,
   MIN_MAP_ZOOM,
@@ -39,7 +39,7 @@ import {
   formatEta,
   maneuverArrow,
 } from './geo.ts'
-import { parseDirectVoiceCommand, sendChatMessage } from './llm.ts'
+import { parseDefaultNavFallback, sendChatMessage } from './llm.ts'
 import { G2MapRenderer } from './map-renderer.ts'
 import {
   computeRoute,
@@ -47,7 +47,14 @@ import {
   resolveEffectiveMapProvider,
   searchPlaces,
 } from './maps.ts'
-import { transcribePcm } from './stt.ts'
+import {
+  effectiveSttLabel,
+  isBrowserSpeechSupported,
+  resolveEffectiveSttProvider,
+  STT_UNAVAILABLE_MESSAGE,
+  transcribePcm,
+  transcribeViaBrowserSpeech,
+} from './stt.ts'
 import type {
   AppConfig,
   BackendPreset,
@@ -68,6 +75,10 @@ const FALLBACK_LOCATION: GeoFix = {
   lng: 139.767125,
   timestamp: 0,
 }
+
+/** AI バックエンド未設定（ナビ専用デフォルトモード）で雑談・質問を受けたときの穏やかな案内文。 */
+const NAV_ONLY_MODE_MESSAGE =
+  '現在AIバックエンド未設定（ナビ専用デフォルトモード）です。場所名や『〇〇まで車で行きたい』で案内できます。汎用会話には設定タブで xangi または Muse を設定してください。'
 
 /** トーク画面 1 ページあたりの目安文字数（576×204 の G2 テキスト領域向け）。 */
 const TALK_PAGE_CHAR_BUDGET = 160
@@ -132,6 +143,8 @@ async function bootstrap(): Promise<void> {
   let chatHistory: ChatMessage[] = []
   let talkPageIndex = 0
   let voiceState: 'idle' | 'recording' | 'transcribing' | 'thinking' = 'idle'
+  /** ブラウザ音声認識で聞き取り中か（G2 PCM 録音と区別し、長押し解除で PCM 停止処理に入らないため）。 */
+  let browserSpeechActive = false
   let pcmChunks: Uint8Array[] = []
   let statusLevel: 'ok' | 'busy' | 'err' = 'ok'
   let statusText = bridge ? 'G2接続済み' : 'ブラウザプレビュー'
@@ -158,55 +171,48 @@ async function bootstrap(): Promise<void> {
   const clockLabel = (): string =>
     new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
 
+  /**
+   * マップ画面の 3 枠（右上ステータス / 左上ターン / 左下フッタ）を組み立てる。
+   * 運転の邪魔にならないよう、各枠は最小限の短文だけにする（操作ガイドは載せない）。
+   */
   const buildMapHudTexts = (): MapHudTexts => {
     const provider = mapProviderShortLabel(resolveEffectiveMapProvider(config))
-    const gpsMark = hasRealGpsFix ? 'GPS' : simTimer !== null ? 'SIM' : '仮'
-    const voiceBadge =
-      voiceState === 'recording'
-        ? ' REC'
-        : voiceState === 'transcribing'
-          ? ' STT'
-          : voiceState === 'thinking'
-            ? ' AI'
-            : ''
-    const header = `${clockLabel()} [${travelModeLabel(config.travelMode)}] ${provider} ${gpsMark}${voiceBadge}`
+    const modeLabel = travelModeLabel(config.travelMode)
 
     if (voiceState === 'recording') {
       return {
-        header,
-        turn: '● 録音中…\n目的地や質問を話してください\n離すと送信します',
-        footer: `STT: ${config.sttProvider === 'groq' ? 'Groq' : 'Bridge'} / AI: ${backendLabel(config.activeBackend)}`,
+        status: `${clockLabel()} REC`,
+        turn: '● 録音中…\n話してください',
+        footer: `STT: ${effectiveSttLabel(resolveEffectiveSttProvider(config, isBrowserSpeechSupported()))}`,
       }
     }
     if (voiceState === 'transcribing') {
-      return {
-        header,
-        turn: '音声を文字起こし中…',
-        footer: `STT: ${config.sttProvider === 'groq' ? 'Groq Whisper' : 'Bridge'}`,
-      }
+      return { status: `${clockLabel()} STT`, turn: '文字起こし中…', footer: ' ' }
     }
     if (voiceState === 'thinking') {
       return {
-        header,
-        turn: `${backendLabel(config.activeBackend)} が応答中…`,
-        footer: 'しばらくお待ちください',
+        status: `${clockLabel()} AI`,
+        turn: `${backendLabel(config.activeBackend)} 応答中…`,
+        footer: ' ',
       }
     }
 
+    const status = `${clockLabel()} ${modeLabel} ${provider}`
+
     if (!route) {
-      const orient = config.orientation === 'heading-up' ? '進行方向上' : '北上'
+      const orient = config.orientation === 'heading-up' ? '進行上' : '北上'
       return {
-        header,
-        turn: '目的地未設定\n\n長押し: 音声で目的地/会話\nタップ: トーク画面へ',
-        footer: `Z${config.zoom} ${orient}\n上下:ズーム / 2回:移動切替`,
+        status,
+        turn: '目的地未設定\n長押し: 音声',
+        footer: `Z${config.zoom} ${orient}`,
       }
     }
 
     if (progress?.arrived) {
       return {
-        header,
-        turn: `◎ 目的地に到着\n${route.destination.name}`,
-        footer: 'メニューから「案内終了」\n長押し: 次の目的地を話す',
+        status,
+        turn: `◎ 到着\n${truncate(route.destination.name, 16)}`,
+        footer: ' ',
       }
     }
 
@@ -216,11 +222,11 @@ async function bootstrap(): Promise<void> {
     const turnLines: string[] = []
 
     if (step?.transit) {
-      turnLines.push(`${arrow} ${step.transit.lineName}`)
+      turnLines.push(`■ ${step.transit.lineName}`)
       if (step.transit.departureStop && step.transit.arrivalStop) {
-        turnLines.push(`${step.transit.departureStop} → ${step.transit.arrivalStop}`)
-      }
-      if (step.transit.departureTime) {
+        const time = step.transit.departureTime ? ` (${step.transit.departureTime}発)` : ''
+        turnLines.push(`${step.transit.departureStop}→${step.transit.arrivalStop}${time}`)
+      } else if (step.transit.departureTime) {
         turnLines.push(`${step.transit.departureTime}発 (${nextDist})`)
       }
     } else if (step) {
@@ -230,32 +236,23 @@ async function bootstrap(): Promise<void> {
       turnLines.push(`↑ ${nextDist}`)
       turnLines.push(`${route.destination.name} 方面`)
     }
-
     if (progress?.offRoute) {
-      turnLines.push('※ ルート再計算中…')
-    } else {
-      turnLines.push(`目的地: ${truncate(route.destination.name, 14)}`)
+      turnLines.push('※ 再計算中…')
     }
 
     const remDist = formatDistance(progress?.remainingDistanceMeters ?? route.distanceMeters)
     const remSec = progress?.remainingDurationSeconds ?? route.durationSeconds
-    const remDur = formatDuration(remSec)
-    const eta = formatEta(remSec)
-    const footer = `残 ${remDist} ・ ${remDur} (${eta}着)\n上下:Z${config.zoom} 長押し:音声`
+    const footer = `残${remDist} ${formatDuration(remSec)} ${formatEta(remSec)}着\n${truncate(route.destination.name, 16)}`
 
-    return {
-      header,
-      turn: turnLines.join('\n'),
-      footer,
-    }
+    return { status, turn: turnLines.join('\n'), footer }
   }
 
   const buildTalkPages = (): string[] => {
     if (voiceState === 'recording') {
-      return ['● 録音中…\n目的地や質問を話してください。\nボタンを離すと送信します。']
+      return ['● 録音中…\n目的地や質問を話してください。']
     }
     if (voiceState === 'transcribing') {
-      return ['Groq Whisper で音声を文字起こししています…']
+      return ['音声を文字起こししています…']
     }
     if (voiceState === 'thinking') {
       return [`${backendLabel(config.activeBackend)} の応答を待っています…`]
@@ -325,17 +322,18 @@ async function bootstrap(): Promise<void> {
       isRecording: voiceState === 'recording',
       isSimulating: simTimer !== null,
       g2Connected: Boolean(bridge),
+      browserSpeechSupported: isBrowserSpeechSupported(),
     })
 
     // 地図フレーム描画（ブラウザプレビューでも常時描画する）
     try {
-      const frames = await mapRenderer.render(
+      const frame = await mapRenderer.render(
         { fix, headingDeg, route, progress, config },
         ui?.previewCanvas,
       )
       if (display.getScreenMode() === 'map') {
         await display.updateMapTexts(mapTexts)
-        display.pushMapFrames(frames)
+        display.pushMapFrame(frame)
       } else {
         await display.updateTalkTexts(talkTexts)
       }
@@ -547,6 +545,15 @@ async function bootstrap(): Promise<void> {
     talkPageIndex = Math.max(0, pages.length - 1)
   }
 
+  /** ローカル解析で得た NavIntent を、トークに表示する短い確認文へ変換する。 */
+  const describeLocalIntent = (intent: NavIntent): string => {
+    if (intent.action === 'stop') return '案内を終了します。'
+    if (intent.action === 'change_mode' && intent.mode) {
+      return `移動手段を${travelModeLabel(intent.mode)}に変更します。`
+    }
+    return `「${intent.destination ?? ''}」を検索して案内します。`
+  }
+
   const handleSendTalkText = async (text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
@@ -554,21 +561,17 @@ async function bootstrap(): Promise<void> {
     const priorHistory = [...chatHistory]
     appendMessage('user', trimmed)
 
-    const activeProfile = getActiveBackendProfile(config)
-    // AI バックエンド URL 未設定時でも直接的なナビ命令ならローカル解析で即応する
-    if (!activeProfile.endpointUrl.trim()) {
-      const localIntent = parseDirectVoiceCommand(trimmed)
+    // AI バックエンド未設定時はエラーにせず、ナビ専用のデフォルトモードで処理する
+    if (!isBackendConfigured(config)) {
+      const localIntent = parseDefaultNavFallback(trimmed)
       if (localIntent) {
-        appendMessage('assistant', 'ローカル解析でナビ操作を実行します。', localIntent)
+        appendMessage('assistant', describeLocalIntent(localIntent), localIntent)
         await refreshAllViews()
         await applyNavIntent(localIntent)
         return
       }
-      appendMessage(
-        'assistant',
-        `AIバックエンド (${backendLabel(config.activeBackend)}) の URL が未設定です。設定タブで xangi または Muse の URL を入力してください。`,
-      )
-      setStatus('err', 'AI未設定')
+      appendMessage('assistant', NAV_ONLY_MODE_MESSAGE)
+      setStatus('ok', 'ナビ専用モード')
       await refreshAllViews()
       return
     }
@@ -601,8 +604,46 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  /**
+   * ブラウザ音声認識（API キー不要）で 1 回聞き取り、認識文をそのままトーク送信へ流す。
+   * G2 未接続のスマホ/PC ブラウザでも使える。
+   */
+  const runBrowserSpeechInput = async () => {
+    if (voiceState !== 'idle') return
+    browserSpeechActive = true
+    voiceState = 'recording'
+    setStatus('busy', '音声認識中…（話してください）')
+    await refreshAllViews()
+    try {
+      const transcript = await transcribeViaBrowserSpeech(config.sttLanguage)
+      voiceState = 'idle'
+      browserSpeechActive = false
+      if (bridge) await display.showTalkScreen(buildTalkHudTexts())
+      ui?.setActiveTab('talk')
+      await handleSendTalkText(transcript)
+    } catch (error) {
+      voiceState = 'idle'
+      browserSpeechActive = false
+      const message = error instanceof Error ? error.message : String(error)
+      setStatus('err', 'STTエラー', message)
+      await refreshAllViews()
+    }
+  }
+
   const startVoiceRecording = async () => {
     if (!bridge || voiceState !== 'idle') return
+    // 実効 STT が browser / none のときは G2 PCM を使えないため、ブラウザ音声認識か案内に切り替える
+    const sttProvider = resolveEffectiveSttProvider(config, isBrowserSpeechSupported())
+    if (sttProvider === 'browser') {
+      await runBrowserSpeechInput()
+      return
+    }
+    if (sttProvider === 'none') {
+      appendMessage('assistant', STT_UNAVAILABLE_MESSAGE)
+      setStatus('err', 'STT未設定', STT_UNAVAILABLE_MESSAGE)
+      await refreshAllViews()
+      return
+    }
     pcmChunks = []
     voiceState = 'recording'
     setStatus('busy', '音声録音中…')
@@ -624,7 +665,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const stopVoiceRecordingAndSubmit = async () => {
-    if (!bridge || voiceState !== 'recording') return
+    if (!bridge || voiceState !== 'recording' || browserSpeechActive) return
     try {
       await bridge.audioControl(false)
     } catch {
@@ -651,6 +692,15 @@ async function bootstrap(): Promise<void> {
   }
 
   const toggleVoiceRecording = async () => {
+    // ブラウザ音声認識は無音で自動終了する 1 回完結の入力なので、録音中の再押下は無視する
+    if (browserSpeechActive) return
+    if (voiceState === 'idle' && !bridge) {
+      // G2 未接続: ブラウザ音声認識が使えるときだけ音声入力できる
+      if (resolveEffectiveSttProvider(config, isBrowserSpeechSupported()) === 'browser') {
+        await runBrowserSpeechInput()
+      }
+      return
+    }
     if (voiceState === 'recording') {
       await stopVoiceRecordingAndSubmit()
     } else if (voiceState === 'idle') {
@@ -724,7 +774,7 @@ async function bootstrap(): Promise<void> {
   if (bridge) {
     bridge.onEvenHubEvent((event: EvenHubEvent) => {
       // 1. マイク PCM フレーム蓄積
-      if (event.audioEvent && voiceState === 'recording') {
+      if (event.audioEvent && voiceState === 'recording' && !browserSpeechActive) {
         pcmChunks.push(event.audioEvent.audioPcm)
         return
       }
@@ -805,7 +855,7 @@ async function bootstrap(): Promise<void> {
       return
     }
     if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
-      if (voiceState === 'recording') {
+      if (voiceState === 'recording' && !browserSpeechActive) {
         await stopVoiceRecordingAndSubmit()
       }
       return

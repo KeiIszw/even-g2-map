@@ -2,9 +2,10 @@
  * Even G2 スマートグラスの HUD ページ・コンテナ・メニュー・BLE 転送制御モジュール。
  *
  * Even Hub SDK v0.0.16 を用いて以下の 2 画面を切り替える:
- * 1. マップ画面（純正 Navigate 風）:
- *    - 左半分 `288×288`: 2 枚の `ImageContainerProperty`（上 288×144 + 下 288×144）
- *    - 右半分 `278×288`: 3 つの `TextContainerProperty`（ヘッダ / 次ターン案内 / 残り距離＆ヒント）
+ * 1. マップ画面（運転視界を空ける四隅 HUD。純正 Navigate を参考にコンパクト化）:
+ *    - 右下 `160×124`: 1 枚の `ImageContainerProperty`（地図）
+ *    - 左上 `252×92`: ターン案内 2〜3 行 / 右上 `152×32`: 極小ステータス / 左下 `252×46`: 残距離・ETA
+ *    - 中央（x:260..408）は何も置かず、前方視界を確保する
  * 2. トークウィンドウ画面（AI 会話＆音声目的地設定）:
  *    - 全幅 `576×288`: 3 つの `TextContainerProperty`（ヘッダ / 会話本文 / 操作ヒント）
  *
@@ -24,7 +25,7 @@ import {
   TextContainerUpgrade,
   type EvenAppBridge,
 } from '@evenrealities/even_hub_sdk'
-import type { RenderedMapFrames } from './map-renderer.ts'
+import type { RenderedMapFrame } from './map-renderer.ts'
 import type { ScreenMode } from './types.ts'
 
 /** G2 コンテキストメニューの項目 ID（非ゼロ・ページ内一意の規約に従う）。 */
@@ -43,12 +44,31 @@ export const G2_MENU_ID = {
   CLEAR_CHAT: 13,
 } as const
 
-/** マップ画面テキスト 3 枠の内容。 */
+/** マップ画面テキスト 3 枠の内容（右上ステータス / 左上ターン案内 / 左下フッタ）。 */
 export interface MapHudTexts {
-  header: string
+  status: string
   turn: string
   footer: string
 }
+
+/** マップ画面のコンテナ ID。テキスト差分更新と画像更新で同じ値を使うため一箇所に集約する。 */
+const MAP_CONTAINER = {
+  IMAGE: { id: 1, name: 'map-mini' },
+  STATUS: { id: 2, name: 'nav-status' },
+  TURN: { id: 3, name: 'nav-turn' },
+  FOOTER: { id: 4, name: 'nav-footer' },
+} as const
+
+/**
+ * マップ画面の各領域（576×288 座標系）。運転視界のため中央 x:260..408 は空ける。
+ * 右下マップは純正 Navigate を参考に旧 288×288 の 1/4 以下へ縮小した。
+ */
+export const MAP_HUD_LAYOUT = {
+  map: { x: 408, y: 156, width: 160, height: 124 },
+  turn: { x: 8, y: 8, width: 252, height: 92 },
+  status: { x: 416, y: 8, width: 152, height: 32 },
+  footer: { x: 8, y: 236, width: 252, height: 46 },
+} as const
 
 /** トーク画面テキスト 3 枠の内容。 */
 export interface TalkHudTexts {
@@ -69,11 +89,10 @@ export class G2DisplayController {
   private initialized = false
   private currentScreen: ScreenMode = 'map'
   private lastTexts = new Map<number, string>()
-  private lastTopHash = -1
-  private lastBottomHash = -1
+  private lastMapHash = -1
 
   private imagePushInFlight = false
-  private queuedFrames: RenderedMapFrames | null = null
+  private queuedFrame: RenderedMapFrame | null = null
   private lastImagePushedAt = 0
   private retryTimer: number | null = null
 
@@ -93,8 +112,7 @@ export class G2DisplayController {
   async initMapScreen(texts: MapHudTexts): Promise<boolean> {
     this.currentScreen = 'map'
     this.lastTexts.clear()
-    this.lastTopHash = -1
-    this.lastBottomHash = -1
+    this.lastMapHash = -1
 
     if (!this.bridge) {
       this.initialized = true
@@ -107,9 +125,7 @@ export class G2DisplayController {
     )
     this.initialized = result === 0
     if (this.initialized) {
-      this.lastTexts.set(3, texts.header)
-      this.lastTexts.set(4, texts.turn)
-      this.lastTexts.set(5, texts.footer)
+      this.rememberMapTexts(texts)
     }
     return this.initialized
   }
@@ -127,23 +143,20 @@ export class G2DisplayController {
 
     this.currentScreen = 'map'
     this.lastTexts.clear()
-    this.lastTopHash = -1
-    this.lastBottomHash = -1
+    this.lastMapHash = -1
 
     if (!this.bridge) return
     const ok = await this.bridge.rebuildPageContainer(
       new RebuildPageContainer(buildMapPagePayload(texts)),
     )
     if (ok) {
-      this.lastTexts.set(3, texts.header)
-      this.lastTexts.set(4, texts.turn)
-      this.lastTexts.set(5, texts.footer)
+      this.rememberMapTexts(texts)
     }
   }
 
   /** トークウィンドウ画面へ切り替える（`rebuildPageContainer`）。 */
   async showTalkScreen(texts: TalkHudTexts): Promise<void> {
-    this.queuedFrames = null
+    this.queuedFrame = null
     if (this.currentScreen === 'talk' && this.initialized) {
       await this.updateTalkTexts(texts)
       return
@@ -151,8 +164,7 @@ export class G2DisplayController {
 
     this.currentScreen = 'talk'
     this.lastTexts.clear()
-    this.lastTopHash = -1
-    this.lastBottomHash = -1
+    this.lastMapHash = -1
 
     if (!this.bridge) {
       this.initialized = true
@@ -174,12 +186,19 @@ export class G2DisplayController {
     this.lastTexts.set(12, texts.footer)
   }
 
-  /** マップ画面右側の 3 つのテキスト領域を差分のみ更新する。 */
+  /** マップ画面の 3 つのテキスト領域（ステータス/ターン/フッタ）を差分のみ更新する。 */
   async updateMapTexts(texts: MapHudTexts): Promise<void> {
     if (this.currentScreen !== 'map') return
-    await this.upgradeTextIfChanged(3, 'nav-header', texts.header)
-    await this.upgradeTextIfChanged(4, 'nav-turn', texts.turn)
-    await this.upgradeTextIfChanged(5, 'nav-footer', texts.footer)
+    await this.upgradeTextIfChanged(MAP_CONTAINER.STATUS.id, MAP_CONTAINER.STATUS.name, texts.status)
+    await this.upgradeTextIfChanged(MAP_CONTAINER.TURN.id, MAP_CONTAINER.TURN.name, texts.turn)
+    await this.upgradeTextIfChanged(MAP_CONTAINER.FOOTER.id, MAP_CONTAINER.FOOTER.name, texts.footer)
+  }
+
+  /** 画面構築直後に送った内容を差分判定キャッシュへ記録する。 */
+  private rememberMapTexts(texts: MapHudTexts): void {
+    this.lastTexts.set(MAP_CONTAINER.STATUS.id, texts.status || ' ')
+    this.lastTexts.set(MAP_CONTAINER.TURN.id, texts.turn || ' ')
+    this.lastTexts.set(MAP_CONTAINER.FOOTER.id, texts.footer || ' ')
   }
 
   /** トーク画面の 3 つのテキスト領域を差分のみ更新する。 */
@@ -191,12 +210,12 @@ export class G2DisplayController {
   }
 
   /**
-   * 描画済みの上下地図フレームを G2 へ安全に送信予約する。
+   * 描画済みの地図フレームを G2 へ安全に送信予約する。
    * 送信中に新しいフレームが届いた場合は最新フレームのみを保持し、古い中間フレームを捨てる。
    */
-  pushMapFrames(frames: RenderedMapFrames): void {
+  pushMapFrame(frame: RenderedMapFrame): void {
     if (!this.bridge || !this.initialized || this.currentScreen !== 'map') return
-    this.queuedFrames = frames
+    this.queuedFrame = frame
     void this.drainImageQueue()
   }
 
@@ -223,11 +242,11 @@ export class G2DisplayController {
     }
   }
 
-  /** 直列かつ最小間隔を守りながら上下 2 枚の画像スライスを G2 へ転送する。 */
+  /** 直列かつ最小間隔を守りながら地図画像 1 枚を G2 へ転送する（ハッシュ不変なら送らない）。 */
   private async drainImageQueue(): Promise<void> {
-    if (!this.bridge || this.imagePushInFlight || !this.queuedFrames) return
+    if (!this.bridge || this.imagePushInFlight || !this.queuedFrame) return
     if (this.currentScreen !== 'map') {
-      this.queuedFrames = null
+      this.queuedFrame = null
       return
     }
 
@@ -242,104 +261,91 @@ export class G2DisplayController {
       return
     }
 
-    const frames = this.queuedFrames
-    this.queuedFrames = null
+    const frame = this.queuedFrame
+    this.queuedFrame = null
     this.imagePushInFlight = true
     try {
-      if (frames.topHash !== this.lastTopHash && this.currentScreen === 'map') {
+      if (frame.hash !== this.lastMapHash && this.currentScreen === 'map') {
         await this.bridge.updateImageRawData(
           new ImageRawDataUpdate({
-            containerID: 1,
-            containerName: 'map-top',
-            imageData: frames.topPng,
+            containerID: MAP_CONTAINER.IMAGE.id,
+            containerName: MAP_CONTAINER.IMAGE.name,
+            imageData: frame.png,
           }),
         )
-        this.lastTopHash = frames.topHash
-      }
-      if (frames.bottomHash !== this.lastBottomHash && this.currentScreen === 'map') {
-        await this.bridge.updateImageRawData(
-          new ImageRawDataUpdate({
-            containerID: 2,
-            containerName: 'map-bottom',
-            imageData: frames.bottomPng,
-          }),
-        )
-        this.lastBottomHash = frames.bottomHash
+        this.lastMapHash = frame.hash
       }
       this.lastImagePushedAt = Date.now()
     } catch (error) {
       console.warn('updateImageRawData failed', error)
     } finally {
       this.imagePushInFlight = false
-      if (this.queuedFrames && this.currentScreen === 'map') {
+      if (this.queuedFrame && this.currentScreen === 'map') {
         void this.drainImageQueue()
       }
     }
   }
 }
 
-/** マップ画面（左 288×288 地図 + 右 278×288 ターンバイターン）のコンテナ構成を返す。 */
+/**
+ * マップ画面（右下 160×124 地図 + 四隅の最小テキスト）のコンテナ構成を返す。
+ *
+ * zOrderIndex は地図→ターン→ステータス→フッタの順。イベント捕捉（ジェスチャー受信）は
+ * 画面で最も目に入るターン案内コンテナ 1 つだけに持たせる（SDK 規約: 1 ページ 1 つ）。
+ */
 export function buildMapPagePayload(texts: MapHudTexts) {
+  const L = MAP_HUD_LAYOUT
   return {
-    containerTotalNum: 5,
+    containerTotalNum: 4,
     imageObject: [
       new ImageContainerProperty({
-        xPosition: 0,
-        yPosition: 0,
-        width: 288,
-        height: 144,
-        containerID: 1,
-        containerName: 'map-top',
+        xPosition: L.map.x,
+        yPosition: L.map.y,
+        width: L.map.width,
+        height: L.map.height,
+        containerID: MAP_CONTAINER.IMAGE.id,
+        containerName: MAP_CONTAINER.IMAGE.name,
         zOrderIndex: 1,
-      }),
-      new ImageContainerProperty({
-        xPosition: 0,
-        yPosition: 144,
-        width: 288,
-        height: 144,
-        containerID: 2,
-        containerName: 'map-bottom',
-        zOrderIndex: 2,
       }),
     ],
     textObject: [
       new TextContainerProperty({
-        xPosition: 298,
-        yPosition: 0,
-        width: 278,
-        height: 42,
+        xPosition: L.turn.x,
+        yPosition: L.turn.y,
+        width: L.turn.width,
+        height: L.turn.height,
         paddingLength: 2,
-        containerID: 3,
-        containerName: 'nav-header',
-        content: texts.header || ' ',
-        textColor: 3,
+        containerID: MAP_CONTAINER.TURN.id,
+        containerName: MAP_CONTAINER.TURN.name,
+        content: texts.turn || ' ',
+        textColor: 4,
+        zOrderIndex: 2,
+        isEventCapture: 1,
+      }),
+      new TextContainerProperty({
+        xPosition: L.status.x,
+        yPosition: L.status.y,
+        width: L.status.width,
+        height: L.status.height,
+        paddingLength: 1,
+        containerID: MAP_CONTAINER.STATUS.id,
+        containerName: MAP_CONTAINER.STATUS.name,
+        content: texts.status || ' ',
+        textColor: 2,
         zOrderIndex: 3,
         isEventCapture: 0,
       }),
       new TextContainerProperty({
-        xPosition: 298,
-        yPosition: 44,
-        width: 278,
-        height: 158,
+        xPosition: L.footer.x,
+        yPosition: L.footer.y,
+        width: L.footer.width,
+        height: L.footer.height,
         paddingLength: 2,
-        containerID: 4,
-        containerName: 'nav-turn',
-        content: texts.turn || ' ',
-        textColor: 4,
-        zOrderIndex: 4,
-        isEventCapture: 1,
-      }),
-      new TextContainerProperty({
-        xPosition: 298,
-        yPosition: 206,
-        width: 278,
-        height: 82,
-        paddingLength: 2,
-        containerID: 5,
-        containerName: 'nav-footer',
+        containerID: MAP_CONTAINER.FOOTER.id,
+        containerName: MAP_CONTAINER.FOOTER.name,
         content: texts.footer || ' ',
         textColor: 2,
-        zOrderIndex: 5,
+        zOrderIndex: 4,
         isEventCapture: 0,
       }),
     ],
