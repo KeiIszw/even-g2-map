@@ -1,0 +1,48 @@
+{
+  "package_id": "com.kei.g2mapnav",
+  "edition": "202601",
+  "name": "G2 Map Nav",
+  "version": "0.1.0",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "location",
+      "desc": "Uses your phone location and heading to render the map and turn-by-turn navigation on Even G2."
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "Captures voice commands from the Even G2 microphone for destination search and AI chat."
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "Optional phone microphone fallback for voice destination input and AI chat."
+    },
+    {
+      "name": "network",
+      "desc": "Connects to map/routing APIs (OpenStreetMap or Google Maps), Groq STT, and your configured AI backend (Muse or xangi).",
+      "whitelist": [
+        "https://a.basemaps.cartocdn.com",
+        "https://b.basemaps.cartocdn.com",
+        "https://c.basemaps.cartocdn.com",
+        "https://d.basemaps.cartocdn.com",
+        "https://tile.openstreetmap.org",
+        "https://routing.openstreetmap.de",
+        "https://router.project-osrm.org",
+        "https://nominatim.openstreetmap.org",
+        "https://photon.komoot.io",
+        "https://routes.googleapis.com",
+        "https://places.googleapis.com",
+        "https://maps.googleapis.com",
+        "https://api.groq.com",
+        "http://localhost:18888",
+        "http://127.0.0.1:18888"
+      ]
+    }
+  ],
+  "supported_languages": [
+    "ja",
+    "en"
+  ]
+}

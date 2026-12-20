@@ -1,0 +1,561 @@
+/**
+ * スマホ Companion 画面（Even App WebView / ブラウザ単体プレビュー）の UI 構築・更新モジュール。
+ *
+ * 3 タブ構成（ナビ / トーク / 設定）を描画し、ユーザー操作をコールバック経由で
+ * `src/main.ts` のアプリコントローラへ通知する。
+ *
+ * 副作用: 指定ルート要素配下の DOM 構築とイベントリスナー登録を行う。
+ */
+import { backendLabel } from './config.ts'
+import type { MapHudTexts } from './g2-ui.ts'
+import type {
+  AppConfig,
+  BackendPreset,
+  ChatMessage,
+  MapProvider,
+  NavIntent,
+  PlaceResult,
+  RoutePlan,
+  SttProvider,
+  TravelMode,
+} from './types.ts'
+import { APP_BUILD_LABEL } from './version.ts'
+
+export type CompanionTab = 'nav' | 'talk' | 'settings'
+
+/** Companion UI からアプリコントローラへ渡す操作ハンドラ群。 */
+export interface CompanionHandlers {
+  onSearchPlaces: (query: string) => Promise<void>
+  onSelectDestination: (place: PlaceResult) => Promise<void>
+  onChangeTravelMode: (mode: TravelMode) => Promise<void>
+  onChangeMapProvider: (provider: MapProvider) => Promise<void>
+  onToggleOrientation: () => void
+  onChangeZoom: (delta: number) => void
+  onStopNavigation: () => void
+  onToggleSimulation: () => void
+  onOpenTalkOnG2: () => void
+  onBackToMapOnG2: () => void
+  onSendTalkText: (text: string) => Promise<void>
+  onToggleVoiceRecording: () => Promise<void>
+  onApplyNavIntent: (intent: NavIntent) => Promise<void>
+  onClearChat: () => void
+  onSaveConfig: (next: AppConfig) => Promise<void>
+}
+
+/** UI へ反映する現在状態スナップショット。 */
+export interface CompanionViewState {
+  statusLevel: 'ok' | 'busy' | 'err'
+  statusText: string
+  bannerText: string
+  config: AppConfig
+  hudTexts: MapHudTexts
+  candidates: PlaceResult[]
+  route: RoutePlan | null
+  chatHistory: ChatMessage[]
+  isRecording: boolean
+  isSimulating: boolean
+  g2Connected: boolean
+}
+
+/** Companion UI の操作参照ハンドル。 */
+export interface CompanionUiHandle {
+  previewCanvas: HTMLCanvasElement
+  setActiveTab: (tab: CompanionTab) => void
+  syncState: (state: CompanionViewState) => void
+  syncSettingsForm: (config: AppConfig) => void
+}
+
+/**
+ * Companion UI を DOM にマウントし、状態同期用のハンドルを返す。
+ *
+ * @param root マウント先要素（通常 `#app`）
+ * @param initialConfig 初期設定値
+ * @param handlers ユーザー操作コールバック
+ * @returns UI 更新ハンドル
+ */
+export function mountCompanionUi(
+  root: HTMLElement,
+  initialConfig: AppConfig,
+  handlers: CompanionHandlers,
+): CompanionUiHandle {
+  root.innerHTML = `
+    <div class="app-shell">
+      <div class="topbar">
+        <h1>${APP_BUILD_LABEL}</h1>
+        <span id="status-pill" class="status-pill">起動中</span>
+      </div>
+      <div id="banner" class="banner" style="display:none;"></div>
+
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-tab="nav">ナビ / 地図</button>
+        <button type="button" class="tab-btn" data-tab="talk">トーク (AI)</button>
+        <button type="button" class="tab-btn" data-tab="settings">設定</button>
+      </div>
+
+      <!-- ナビ / 地図タブ -->
+      <section id="panel-nav" class="panel active">
+        <div class="hud-preview">
+          <canvas id="map-preview" width="288" height="288"></canvas>
+          <div class="hud-text-pane">
+            <div id="hud-header" class="hud-header"></div>
+            <div id="hud-turn" class="hud-turn"></div>
+            <div id="hud-footer" class="hud-footer"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">目的地を検索</div>
+          <form id="search-form" class="row">
+            <input id="search-input" type="text" placeholder="駅名・施設名・住所（例: 東京駅）" />
+            <button type="submit" class="primary">検索</button>
+          </form>
+          <div id="candidate-list" class="candidate-list"></div>
+          <div id="route-notice" class="notice-box" style="display:none;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">移動手段・地図コントロール</div>
+          <div class="mode-grid">
+            <button type="button" data-mode="walking">徒歩</button>
+            <button type="button" data-mode="driving">車</button>
+            <button type="button" data-mode="cycling">自転車</button>
+            <button type="button" data-mode="transit">公共交通</button>
+          </div>
+          <div class="row-wrap" style="margin-top:8px;">
+            <button type="button" id="btn-provider-osm">OSM (既定)</button>
+            <button type="button" id="btn-provider-google">Google Maps</button>
+            <button type="button" id="btn-orientation">向き切替</button>
+            <button type="button" id="btn-zoom-in">ズーム +</button>
+            <button type="button" id="btn-zoom-out">ズーム -</button>
+            <button type="button" id="btn-sim">走行デモ</button>
+            <button type="button" id="btn-open-talk">G2トーク画面</button>
+            <button type="button" id="btn-stop-nav" class="danger">案内終了</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- トークタブ -->
+      <section id="panel-talk" class="panel">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <div class="card-title" style="margin:0;">AIトーク & 音声目的地設定 (<span id="talk-backend-label"></span>)</div>
+            <div class="row">
+              <button type="button" id="btn-talk-to-map">G2地図へ</button>
+              <button type="button" id="btn-clear-chat">クリア</button>
+            </div>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="talk-form" class="row">
+            <input id="talk-input" type="text" placeholder="例: 新宿駅まで電車で行きたい / 近くの美味しいカフェは？" />
+            <button type="submit" class="primary">送信</button>
+          </form>
+          <div class="row-wrap" style="margin-top:8px;">
+            <button type="button" id="btn-voice-rec" class="primary">音声録音を開始</button>
+          </div>
+          <p class="hint">G2 実機では長押しで録音→離すと Groq STT で文字起こしし、設定済みバックエンド（xangi / Muse 等）へ送信します。</p>
+        </div>
+      </section>
+
+      <!-- 設定タブ -->
+      <section id="panel-settings" class="panel">
+        <form id="settings-form">
+          <div class="card">
+            <div class="card-title">AI バックエンド設定 (xangi / Muse / カスタム)</div>
+            <div class="field">
+              <label for="cfg-active-backend">使用するバックエンド</label>
+              <select id="cfg-active-backend">
+                <option value="xangi">xangi (Even G2 Bridge /v1/chat/completions)</option>
+                <option value="muse">Muse (OpenAI互換エンドポイント)</option>
+                <option value="custom">カスタム (OpenAI互換 / Groq LLM 等)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="cfg-backend-url">チャット Endpoint URL</label>
+              <input id="cfg-backend-url" type="url" placeholder="https://.../v1/chat/completions" />
+              <p class="hint" id="cfg-backend-hint"></p>
+            </div>
+
+            <div class="field">
+              <label for="cfg-backend-key">Bearer Token / API Key</label>
+              <input id="cfg-backend-key" type="password" placeholder="トークンまたは API キー" autocomplete="off" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-backend-model">Model 名（任意）</label>
+              <input id="cfg-backend-model" type="text" placeholder="例: xangi / muse / llama-3.3-70b-versatile" />
+            </div>
+
+            <label class="checkbox-row">
+              <input id="cfg-backend-inline" type="checkbox" />
+              <span>最終 user メッセージへナビ文脈を同梱（xangi-even-g2 bridge 向け）</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input id="cfg-auto-nav" type="checkbox" />
+              <span>トークで目的地が設定されたら自動でナビ画面へ移行</span>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-title">音声認識 (STT) 設定</div>
+            <div class="field">
+              <label for="cfg-stt-provider">STT プロバイダ</label>
+              <select id="cfg-stt-provider">
+                <option value="groq">Groq Whisper API (既定・推奨)</option>
+                <option value="bridge">xangi-even-g2 Bridge (/stt)</option>
+              </select>
+            </div>
+
+            <div id="stt-groq-group">
+              <div class="field">
+                <label for="cfg-groq-key">Groq API Key</label>
+                <input id="cfg-groq-key" type="password" placeholder="gsk_..." autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="cfg-groq-model">Groq Whisper モデル</label>
+                <select id="cfg-groq-model">
+                  <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (高速・推奨)</option>
+                  <option value="whisper-large-v3">whisper-large-v3 (高精度)</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="stt-bridge-group" style="display:none;">
+              <div class="field">
+                <label for="cfg-bridge-stt-url">Bridge STT URL</label>
+                <input id="cfg-bridge-stt-url" type="url" placeholder="http://100.x.y.z:18888/api/devices/xangi-even-g2/stt" />
+              </div>
+              <div class="field">
+                <label for="cfg-bridge-stt-token">Bridge Token</label>
+                <input id="cfg-bridge-stt-token" type="password" autocomplete="off" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="cfg-mic-source">音声入力マイク</label>
+              <select id="cfg-mic-source">
+                <option value="glasses">Even G2 マイク (既定)</option>
+                <option value="phone">スマホマイク</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">地図 API 設定</div>
+            <div class="field">
+              <label for="cfg-map-provider">地図・ルートプロバイダ</label>
+              <select id="cfg-map-provider">
+                <option value="osm">OpenStreetMap (デフォルト・APIキー不要)</option>
+                <option value="google">Google Maps (車・徒歩・自転車・公共交通対応)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="cfg-google-key">Google Maps API Key（Google 選択時に使用）</label>
+              <input id="cfg-google-key" type="password" placeholder="AIza..." autocomplete="off" />
+              <p class="hint">Google Cloud で Routes API と Places API (New) を有効にしてください。</p>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="cfg-google-static" type="checkbox" />
+              <span>背景道路タイルにも Google Static Maps を使用（OFF なら無料 OSM ダークタイルで節約）</span>
+            </label>
+          </div>
+
+          <button type="submit" class="primary" style="width:100%; padding:11px;">設定を保存</button>
+        </form>
+      </section>
+    </div>
+  `
+
+  const q = <T extends HTMLElement>(sel: string): T => {
+    const el = root.querySelector<T>(sel)
+    if (!el) throw new Error(`Missing UI element: ${sel}`)
+    return el
+  }
+
+  const previewCanvas = q<HTMLCanvasElement>('#map-preview')
+  const statusPill = q<HTMLSpanElement>('#status-pill')
+  const bannerEl = q<HTMLDivElement>('#banner')
+  const hudHeader = q<HTMLDivElement>('#hud-header')
+  const hudTurn = q<HTMLDivElement>('#hud-turn')
+  const hudFooter = q<HTMLDivElement>('#hud-footer')
+  const searchForm = q<HTMLFormElement>('#search-form')
+  const searchInput = q<HTMLInputElement>('#search-input')
+  const candidateList = q<HTMLDivElement>('#candidate-list')
+  const routeNotice = q<HTMLDivElement>('#route-notice')
+  const talkBackendLabel = q<HTMLSpanElement>('#talk-backend-label')
+  const chatLog = q<HTMLDivElement>('#chat-log')
+  const talkForm = q<HTMLFormElement>('#talk-form')
+  const talkInput = q<HTMLInputElement>('#talk-input')
+  const voiceRecBtn = q<HTMLButtonElement>('#btn-voice-rec')
+  const simBtn = q<HTMLButtonElement>('#btn-sim')
+  const btnOsm = q<HTMLButtonElement>('#btn-provider-osm')
+  const btnGoogle = q<HTMLButtonElement>('#btn-provider-google')
+
+  // 設定フォーム要素
+  const settingsForm = q<HTMLFormElement>('#settings-form')
+  const cfgActiveBackend = q<HTMLSelectElement>('#cfg-active-backend')
+  const cfgBackendUrl = q<HTMLInputElement>('#cfg-backend-url')
+  const cfgBackendHint = q<HTMLParagraphElement>('#cfg-backend-hint')
+  const cfgBackendKey = q<HTMLInputElement>('#cfg-backend-key')
+  const cfgBackendModel = q<HTMLInputElement>('#cfg-backend-model')
+  const cfgBackendInline = q<HTMLInputElement>('#cfg-backend-inline')
+  const cfgAutoNav = q<HTMLInputElement>('#cfg-auto-nav')
+  const cfgSttProvider = q<HTMLSelectElement>('#cfg-stt-provider')
+  const sttGroqGroup = q<HTMLDivElement>('#stt-groq-group')
+  const sttBridgeGroup = q<HTMLDivElement>('#stt-bridge-group')
+  const cfgGroqKey = q<HTMLInputElement>('#cfg-groq-key')
+  const cfgGroqModel = q<HTMLSelectElement>('#cfg-groq-model')
+  const cfgBridgeSttUrl = q<HTMLInputElement>('#cfg-bridge-stt-url')
+  const cfgBridgeSttToken = q<HTMLInputElement>('#cfg-bridge-stt-token')
+  const cfgMicSource = q<HTMLSelectElement>('#cfg-mic-source')
+  const cfgMapProvider = q<HTMLSelectElement>('#cfg-map-provider')
+  const cfgGoogleKey = q<HTMLInputElement>('#cfg-google-key')
+  const cfgGoogleStatic = q<HTMLInputElement>('#cfg-google-static')
+
+  // 設定フォーム編集中のドラフト（バックエンド切替時に各プロファイルの入力内容を保持するため）
+  let draftConfig: AppConfig = structuredClone(initialConfig)
+  let editingPreset: BackendPreset = draftConfig.activeBackend
+
+  const setActiveTab = (tab: CompanionTab) => {
+    root.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tab)
+    })
+    root.querySelectorAll<HTMLElement>('.panel').forEach((panel) => {
+      panel.classList.toggle('active', panel.id === `panel-${tab}`)
+    })
+  }
+
+  root.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.tab as CompanionTab
+      if (tab) setActiveTab(tab)
+    })
+  })
+
+  // ---- ナビタブ配線 ---------------------------------------------------------
+  searchForm.addEventListener('submit', (e) => {
+    e.preventDefault()
+    const query = searchInput.value.trim()
+    if (query) void handlers.onSearchPlaces(query)
+  })
+
+  root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.mode as TravelMode
+      if (mode) void handlers.onChangeTravelMode(mode)
+    })
+  })
+
+  btnOsm.addEventListener('click', () => void handlers.onChangeMapProvider('osm'))
+  btnGoogle.addEventListener('click', () => void handlers.onChangeMapProvider('google'))
+  q('#btn-orientation').addEventListener('click', () => handlers.onToggleOrientation())
+  q('#btn-zoom-in').addEventListener('click', () => handlers.onChangeZoom(1))
+  q('#btn-zoom-out').addEventListener('click', () => handlers.onChangeZoom(-1))
+  simBtn.addEventListener('click', () => handlers.onToggleSimulation())
+  q('#btn-open-talk').addEventListener('click', () => {
+    handlers.onOpenTalkOnG2()
+    setActiveTab('talk')
+  })
+  q('#btn-stop-nav').addEventListener('click', () => handlers.onStopNavigation())
+
+  // ---- トークタブ配線 -------------------------------------------------------
+  talkForm.addEventListener('submit', (e) => {
+    e.preventDefault()
+    const text = talkInput.value.trim()
+    if (!text) return
+    talkInput.value = ''
+    void handlers.onSendTalkText(text)
+  })
+  voiceRecBtn.addEventListener('click', () => void handlers.onToggleVoiceRecording())
+  q('#btn-talk-to-map').addEventListener('click', () => {
+    handlers.onBackToMapOnG2()
+    setActiveTab('nav')
+  })
+  q('#btn-clear-chat').addEventListener('click', () => handlers.onClearChat())
+
+  // ---- 設定タブ配線 ---------------------------------------------------------
+  const stashCurrentBackendInputs = () => {
+    draftConfig.backends[editingPreset] = {
+      endpointUrl: cfgBackendUrl.value.trim(),
+      apiKey: cfgBackendKey.value.trim(),
+      model: cfgBackendModel.value.trim(),
+      inlineSystemContext: cfgBackendInline.checked,
+    }
+  }
+
+  const populateBackendInputs = (preset: BackendPreset) => {
+    editingPreset = preset
+    const p = draftConfig.backends[preset]
+    cfgBackendUrl.value = p.endpointUrl
+    cfgBackendKey.value = p.apiKey
+    cfgBackendModel.value = p.model
+    cfgBackendInline.checked = p.inlineSystemContext
+    if (preset === 'xangi') {
+      cfgBackendHint.textContent =
+        '例: https://<Tailscaleホスト>/eveng2/v1/chat/completions または http://<TailscaleIP>:18888/api/devices/xangi-even-g2'
+    } else if (preset === 'muse') {
+      cfgBackendHint.textContent =
+        'Muse の OpenAI 互換エンドポイント（/v1/chat/completions）または Muse Relay の URL を入力してください。'
+    } else {
+      cfgBackendHint.textContent =
+        'Groq LLM（既定 URL）や任意の OpenAI 互換 API エンドポイントを設定できます。'
+    }
+  }
+
+  const syncSttVisibility = (provider: SttProvider) => {
+    sttGroqGroup.style.display = provider === 'groq' ? 'block' : 'none'
+    sttBridgeGroup.style.display = provider === 'bridge' ? 'block' : 'none'
+  }
+
+  cfgActiveBackend.addEventListener('change', () => {
+    stashCurrentBackendInputs()
+    const nextPreset = cfgActiveBackend.value as BackendPreset
+    draftConfig.activeBackend = nextPreset
+    populateBackendInputs(nextPreset)
+  })
+
+  cfgSttProvider.addEventListener('change', () => {
+    syncSttVisibility(cfgSttProvider.value as SttProvider)
+  })
+
+  const syncSettingsForm = (config: AppConfig) => {
+    draftConfig = structuredClone(config)
+    cfgActiveBackend.value = config.activeBackend
+    populateBackendInputs(config.activeBackend)
+    cfgAutoNav.checked = config.autoStartNavigationFromTalk
+    cfgSttProvider.value = config.sttProvider
+    syncSttVisibility(config.sttProvider)
+    cfgGroqKey.value = config.groqApiKey
+    cfgGroqModel.value = config.groqSttModel
+    cfgBridgeSttUrl.value = config.bridgeSttUrl
+    cfgBridgeSttToken.value = config.bridgeSttToken
+    cfgMicSource.value = config.micSource
+    cfgMapProvider.value = config.mapProvider
+    cfgGoogleKey.value = config.googleMapsApiKey
+    cfgGoogleStatic.checked = config.useGoogleStaticMapTiles
+  }
+
+  settingsForm.addEventListener('submit', (e) => {
+    e.preventDefault()
+    stashCurrentBackendInputs()
+    const next: AppConfig = {
+      ...draftConfig,
+      activeBackend: cfgActiveBackend.value as BackendPreset,
+      autoStartNavigationFromTalk: cfgAutoNav.checked,
+      sttProvider: cfgSttProvider.value as SttProvider,
+      groqApiKey: cfgGroqKey.value.trim(),
+      groqSttModel: cfgGroqModel.value,
+      bridgeSttUrl: cfgBridgeSttUrl.value.trim(),
+      bridgeSttToken: cfgBridgeSttToken.value.trim(),
+      micSource: cfgMicSource.value as 'glasses' | 'phone',
+      mapProvider: cfgMapProvider.value as MapProvider,
+      googleMapsApiKey: cfgGoogleKey.value.trim(),
+      useGoogleStaticMapTiles: cfgGoogleStatic.checked,
+    }
+    void handlers.onSaveConfig(next)
+  })
+
+  syncSettingsForm(initialConfig)
+
+  // ---- 状態反映 -------------------------------------------------------------
+  const syncState = (state: CompanionViewState) => {
+    statusPill.textContent = state.statusText
+    statusPill.className = `status-pill ${state.statusLevel}`
+
+    if (state.bannerText) {
+      bannerEl.textContent = state.bannerText
+      bannerEl.style.display = 'block'
+    } else {
+      bannerEl.style.display = 'none'
+    }
+
+    hudHeader.textContent = state.hudTexts.header
+    hudTurn.textContent = state.hudTexts.turn
+    hudFooter.textContent = state.hudTexts.footer
+
+    root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+      btn.classList.toggle('active-chip', btn.dataset.mode === state.config.travelMode)
+    })
+
+    btnOsm.classList.toggle('active-chip', state.config.mapProvider === 'osm')
+    btnGoogle.classList.toggle('active-chip', state.config.mapProvider === 'google')
+    simBtn.textContent = state.isSimulating ? 'デモ停止' : '走行デモ'
+    simBtn.disabled = !state.route
+
+    if (state.route?.notice) {
+      routeNotice.textContent = state.route.notice
+      routeNotice.style.display = 'block'
+    } else {
+      routeNotice.style.display = 'none'
+    }
+
+    // 検索候補リスト
+    candidateList.innerHTML = ''
+    for (const place of state.candidates) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'candidate-item'
+      const title = document.createElement('span')
+      title.textContent = place.name
+      const sub = document.createElement('span')
+      sub.className = 'candidate-sub'
+      sub.textContent = place.address || `${place.location.lat.toFixed(4)}, ${place.location.lng.toFixed(4)}`
+      btn.append(title, sub)
+      btn.addEventListener('click', () => void handlers.onSelectDestination(place))
+      candidateList.appendChild(btn)
+    }
+
+    // トーク画面
+    talkBackendLabel.textContent = backendLabel(state.config.activeBackend)
+    voiceRecBtn.textContent = state.isRecording
+      ? '録音を停止して送信'
+      : state.g2Connected
+        ? '音声録音を開始 (G2/Phone)'
+        : '音声録音 (G2接続時のみ)'
+    voiceRecBtn.disabled = !state.g2Connected && !state.isRecording
+
+    chatLog.innerHTML = ''
+    if (state.chatHistory.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'hint'
+      empty.textContent =
+        'まだ会話はありません。「東京駅まで徒歩で案内して」や「おすすめのラーメン屋は？」のように話しかけてみてください。'
+      chatLog.appendChild(empty)
+    } else {
+      for (const msg of state.chatHistory) {
+        const box = document.createElement('div')
+        box.className = `chat-msg ${msg.role}`
+        const role = document.createElement('div')
+        role.className = 'chat-role'
+        role.textContent =
+          msg.role === 'user' ? 'あなた' : backendLabel(state.config.activeBackend)
+        const body = document.createElement('div')
+        body.textContent = msg.content
+        box.append(role, body)
+
+        if (msg.navIntent?.action === 'navigate' && msg.navIntent.destination) {
+          const actionBtn = document.createElement('button')
+          actionBtn.type = 'button'
+          actionBtn.className = 'primary'
+          actionBtn.style.marginTop = '6px'
+          actionBtn.textContent = `「${msg.navIntent.destination}」へ案内開始`
+          const intent = msg.navIntent
+          actionBtn.addEventListener('click', () => void handlers.onApplyNavIntent(intent))
+          box.appendChild(actionBtn)
+        }
+        chatLog.appendChild(box)
+      }
+      chatLog.scrollTop = chatLog.scrollHeight
+    }
+  }
+
+  return {
+    previewCanvas,
+    setActiveTab,
+    syncState,
+    syncSettingsForm,
+  }
+}

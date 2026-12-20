@@ -1,0 +1,978 @@
+/**
+ * G2 Map Nav のメインエントリーポイント＆状態コントローラ。
+ *
+ * Even App WebView 上では `@evenrealities/even_hub_sdk` を初期化して G2 スマートグラスの
+ * HUD（純正 Navigate 風マップ画面 / AI トークウィンドウ画面）、マイク録音、位置情報、
+ * コンテキストメニュー、ジェスチャーイベントを統合制御する。
+ * PC ブラウザ単体で開いた場合は Even Bridge なしで安全にプレビュー起動する。
+ *
+ * 副作用: DOM 描画、位置情報購読、外部 API（地図・STT・AI）通信、G2 デバイス制御。
+ */
+import './styles.css'
+import {
+  AppLocationAccuracy,
+  AudioInputSource,
+  OsEventTypeList,
+  waitForEvenAppBridge,
+  type EvenAppBridge,
+  type EvenHubEvent,
+} from '@evenrealities/even_hub_sdk'
+import { mountCompanionUi, type CompanionUiHandle } from './companion-ui.ts'
+import {
+  backendLabel,
+  getActiveBackendProfile,
+  hydrateConfigFromEvenStorage,
+  loadConfig,
+  MAX_MAP_ZOOM,
+  MIN_MAP_ZOOM,
+  nextTravelMode,
+  saveConfig,
+  travelModeLabel,
+} from './config.ts'
+import { G2_MENU_ID, G2DisplayController, type MapHudTexts, type TalkHudTexts } from './g2-ui.ts'
+import {
+  bearingDegrees,
+  computeNavProgress,
+  distanceMeters,
+  formatDistance,
+  formatDuration,
+  formatEta,
+  maneuverArrow,
+} from './geo.ts'
+import { parseDirectVoiceCommand, sendChatMessage } from './llm.ts'
+import { G2MapRenderer } from './map-renderer.ts'
+import {
+  computeRoute,
+  mapProviderShortLabel,
+  resolveEffectiveMapProvider,
+  searchPlaces,
+} from './maps.ts'
+import { transcribePcm } from './stt.ts'
+import type {
+  AppConfig,
+  BackendPreset,
+  ChatMessage,
+  GeoFix,
+  MapProvider,
+  NavIntent,
+  NavProgress,
+  PlaceResult,
+  RoutePlan,
+  TravelMode,
+} from './types.ts'
+import { concatPcmChunks } from './wav.ts'
+
+/** GPS 未取得時の既定プレビュー座標（東京駅）。 */
+const FALLBACK_LOCATION: GeoFix = {
+  lat: 35.681236,
+  lng: 139.767125,
+  timestamp: 0,
+}
+
+/** トーク画面 1 ページあたりの目安文字数（576×204 の G2 テキスト領域向け）。 */
+const TALK_PAGE_CHAR_BUDGET = 160
+
+/** Even App WebView 環境かどうかを判定して安全に Bridge を取得する。 */
+async function tryConnectEvenBridge(): Promise<EvenAppBridge | null> {
+  const hasFlutterHost =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { flutter_inappwebview?: unknown }).flutter_inappwebview)
+  if (!hasFlutterHost) return null
+  try {
+    return await Promise.race([
+      waitForEvenAppBridge(),
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500)),
+    ])
+  } catch (error) {
+    console.warn('EvenAppBridge 接続に失敗しました', error)
+    return null
+  }
+}
+
+/** 起動元（`appMenu` / `glassesMenu`）を短時間だけ待つ。 */
+function waitForLaunchSource(bridge: EvenAppBridge, timeoutMs = 600): Promise<string> {
+  return new Promise((resolve) => {
+    let settled = false
+    const unsubscribe = bridge.onLaunchSource((source) => {
+      if (settled) return
+      settled = true
+      unsubscribe()
+      resolve(source)
+    })
+    window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      unsubscribe()
+      resolve('unknown')
+    }, timeoutMs)
+  })
+}
+
+async function bootstrap(): Promise<void> {
+  const root = document.getElementById('app')
+  if (!root) throw new Error('#app element not found')
+
+  // 1. Even Bridge 接続と設定復元
+  const bridge = await tryConnectEvenBridge()
+  let launchSource = 'browser'
+  let config: AppConfig = loadConfig()
+  if (bridge) {
+    launchSource = await waitForLaunchSource(bridge)
+    config = await hydrateConfigFromEvenStorage(bridge)
+  }
+
+  // 2. アプリ実行状態
+  let fix: GeoFix = { ...FALLBACK_LOCATION, timestamp: Date.now() }
+  let hasRealGpsFix = false
+  let prevFixForHeading: GeoFix | null = null
+  let headingDeg = 0
+  let route: RoutePlan | null = null
+  let progress: NavProgress | null = null
+  let candidates: PlaceResult[] = []
+  let chatHistory: ChatMessage[] = []
+  let talkPageIndex = 0
+  let voiceState: 'idle' | 'recording' | 'transcribing' | 'thinking' = 'idle'
+  let pcmChunks: Uint8Array[] = []
+  let statusLevel: 'ok' | 'busy' | 'err' = 'ok'
+  let statusText = bridge ? 'G2接続済み' : 'ブラウザプレビュー'
+  let bannerText = ''
+  let simTimer: number | null = null
+  let simPolyIndex = 0
+  let rerouting = false
+
+  const display = new G2DisplayController(bridge)
+
+  let renderScheduled = false
+  const scheduleMapRender = () => {
+    if (renderScheduled) return
+    renderScheduled = true
+    window.setTimeout(() => {
+      renderScheduled = false
+      void refreshAllViews()
+    }, 60)
+  }
+
+  const mapRenderer = new G2MapRenderer(scheduleMapRender)
+
+  // ---- HUD テキスト組み立て --------------------------------------------------
+  const clockLabel = (): string =>
+    new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
+
+  const buildMapHudTexts = (): MapHudTexts => {
+    const provider = mapProviderShortLabel(resolveEffectiveMapProvider(config))
+    const gpsMark = hasRealGpsFix ? 'GPS' : simTimer !== null ? 'SIM' : '仮'
+    const voiceBadge =
+      voiceState === 'recording'
+        ? ' REC'
+        : voiceState === 'transcribing'
+          ? ' STT'
+          : voiceState === 'thinking'
+            ? ' AI'
+            : ''
+    const header = `${clockLabel()} [${travelModeLabel(config.travelMode)}] ${provider} ${gpsMark}${voiceBadge}`
+
+    if (voiceState === 'recording') {
+      return {
+        header,
+        turn: '● 録音中…\n目的地や質問を話してください\n離すと送信します',
+        footer: `STT: ${config.sttProvider === 'groq' ? 'Groq' : 'Bridge'} / AI: ${backendLabel(config.activeBackend)}`,
+      }
+    }
+    if (voiceState === 'transcribing') {
+      return {
+        header,
+        turn: '音声を文字起こし中…',
+        footer: `STT: ${config.sttProvider === 'groq' ? 'Groq Whisper' : 'Bridge'}`,
+      }
+    }
+    if (voiceState === 'thinking') {
+      return {
+        header,
+        turn: `${backendLabel(config.activeBackend)} が応答中…`,
+        footer: 'しばらくお待ちください',
+      }
+    }
+
+    if (!route) {
+      const orient = config.orientation === 'heading-up' ? '進行方向上' : '北上'
+      return {
+        header,
+        turn: '目的地未設定\n\n長押し: 音声で目的地/会話\nタップ: トーク画面へ',
+        footer: `Z${config.zoom} ${orient}\n上下:ズーム / 2回:移動切替`,
+      }
+    }
+
+    if (progress?.arrived) {
+      return {
+        header,
+        turn: `◎ 目的地に到着\n${route.destination.name}`,
+        footer: 'メニューから「案内終了」\n長押し: 次の目的地を話す',
+      }
+    }
+
+    const step = route.steps[progress?.currentStepIndex ?? 0] ?? route.steps[0]
+    const arrow = step ? maneuverArrow(step.maneuver) : '↑'
+    const nextDist = formatDistance(progress?.distanceToNextManeuverMeters ?? route.distanceMeters)
+    const turnLines: string[] = []
+
+    if (step?.transit) {
+      turnLines.push(`${arrow} ${step.transit.lineName}`)
+      if (step.transit.departureStop && step.transit.arrivalStop) {
+        turnLines.push(`${step.transit.departureStop} → ${step.transit.arrivalStop}`)
+      }
+      if (step.transit.departureTime) {
+        turnLines.push(`${step.transit.departureTime}発 (${nextDist})`)
+      }
+    } else if (step) {
+      turnLines.push(`${arrow} ${nextDist}`)
+      turnLines.push(step.instruction)
+    } else {
+      turnLines.push(`↑ ${nextDist}`)
+      turnLines.push(`${route.destination.name} 方面`)
+    }
+
+    if (progress?.offRoute) {
+      turnLines.push('※ ルート再計算中…')
+    } else {
+      turnLines.push(`目的地: ${truncate(route.destination.name, 14)}`)
+    }
+
+    const remDist = formatDistance(progress?.remainingDistanceMeters ?? route.distanceMeters)
+    const remSec = progress?.remainingDurationSeconds ?? route.durationSeconds
+    const remDur = formatDuration(remSec)
+    const eta = formatEta(remSec)
+    const footer = `残 ${remDist} ・ ${remDur} (${eta}着)\n上下:Z${config.zoom} 長押し:音声`
+
+    return {
+      header,
+      turn: turnLines.join('\n'),
+      footer,
+    }
+  }
+
+  const buildTalkPages = (): string[] => {
+    if (voiceState === 'recording') {
+      return ['● 録音中…\n目的地や質問を話してください。\nボタンを離すと送信します。']
+    }
+    if (voiceState === 'transcribing') {
+      return ['Groq Whisper で音声を文字起こししています…']
+    }
+    if (voiceState === 'thinking') {
+      return [`${backendLabel(config.activeBackend)} の応答を待っています…`]
+    }
+    if (chatHistory.length === 0) {
+      return [
+        `トークウィンドウ (${backendLabel(config.activeBackend)})\n\n` +
+          '長押しして話しかけてください。\n' +
+          '例:「東京駅まで車で行きたい」\n' +
+          '例:「近くのカフェを教えて」',
+      ]
+    }
+
+    const combined = chatHistory
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'あなた' : backendLabel(config.activeBackend)}: ${m.content}`)
+      .join('\n\n')
+
+    return splitTextIntoPages(combined, TALK_PAGE_CHAR_BUDGET)
+  }
+
+  const buildTalkHudTexts = (): TalkHudTexts => {
+    const pages = buildTalkPages()
+    talkPageIndex = Math.max(0, Math.min(talkPageIndex, pages.length - 1))
+    const pageMeta = pages.length > 1 ? ` ${talkPageIndex + 1}/${pages.length}` : ''
+    const header = `${clockLabel()} TALK [${backendLabel(config.activeBackend)}] ${travelModeLabel(config.travelMode)}${pageMeta}`
+    const footer = '長押し:音声  上下:ページ  ダブルタップ:地図へ'
+    return {
+      header,
+      body: pages[talkPageIndex] ?? '',
+      footer,
+    }
+  }
+
+  // ---- Companion UI マウント ------------------------------------------------
+  let ui: CompanionUiHandle | null = null
+
+  const setStatus = (level: 'ok' | 'busy' | 'err', text: string, banner = '') => {
+    statusLevel = level
+    statusText = text
+    bannerText = banner
+  }
+
+  const refreshAllViews = async () => {
+    if (route) {
+      progress = computeNavProgress(fix, route)
+      // 実 GPS でルートから大きく逸脱したら自動リルートを試みる
+      if (progress.offRoute && hasRealGpsFix && !rerouting && simTimer === null) {
+        void rerouteCurrentDestination()
+      }
+    } else {
+      progress = null
+    }
+
+    const mapTexts = buildMapHudTexts()
+    const talkTexts = buildTalkHudTexts()
+
+    ui?.syncState({
+      statusLevel,
+      statusText,
+      bannerText,
+      config,
+      hudTexts: mapTexts,
+      candidates,
+      route,
+      chatHistory,
+      isRecording: voiceState === 'recording',
+      isSimulating: simTimer !== null,
+      g2Connected: Boolean(bridge),
+    })
+
+    // 地図フレーム描画（ブラウザプレビューでも常時描画する）
+    try {
+      const frames = await mapRenderer.render(
+        { fix, headingDeg, route, progress, config },
+        ui?.previewCanvas,
+      )
+      if (display.getScreenMode() === 'map') {
+        await display.updateMapTexts(mapTexts)
+        display.pushMapFrames(frames)
+      } else {
+        await display.updateTalkTexts(talkTexts)
+      }
+    } catch (error) {
+      console.warn('Map render failed', error)
+    }
+  }
+
+  // ---- ナビゲーション操作 ---------------------------------------------------
+  const startRouteTo = async (place: PlaceResult, modeOverride?: TravelMode) => {
+    stopSimulation()
+    if (modeOverride && modeOverride !== config.travelMode) {
+      config = { ...config, travelMode: modeOverride }
+      await saveConfig(config, bridge)
+      ui?.syncSettingsForm(config)
+    }
+
+    setStatus('busy', 'ルート検索中…')
+    await refreshAllViews()
+    try {
+      const plan = await computeRoute(fix, place, config.travelMode, config)
+      route = plan
+      candidates = []
+      // 静止中でも出発方向を向くように初期ヘディングをルート先方向へ合わせる
+      if (plan.polyline.length >= 2) {
+        headingDeg = bearingDegrees(plan.polyline[0], plan.polyline[Math.min(3, plan.polyline.length - 1)])
+      }
+      setStatus(
+        'ok',
+        `${place.name} (${formatDuration(plan.durationSeconds)})`,
+        plan.notice ?? '',
+      )
+      await display.showMapScreen(buildMapHudTexts())
+      await refreshAllViews()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setStatus('err', 'ルート失敗', message)
+      await refreshAllViews()
+    }
+  }
+
+  const rerouteCurrentDestination = async () => {
+    if (!route || rerouting) return
+    rerouting = true
+    try {
+      const nextPlan = await computeRoute(fix, route.destination, config.travelMode, config)
+      route = nextPlan
+      setStatus('ok', 'ルート再計算完了', nextPlan.notice ?? '')
+    } catch (error) {
+      console.warn('自動リルート失敗', error)
+    } finally {
+      rerouting = false
+      scheduleMapRender()
+    }
+  }
+
+  const handleSearchPlaces = async (query: string) => {
+    setStatus('busy', '場所を検索中…')
+    await refreshAllViews()
+    try {
+      const found = await searchPlaces(query, fix, config)
+      if (found.length === 0) {
+        candidates = []
+        setStatus('err', '場所未検出', `「${query}」が見つかりませんでした。`)
+        await refreshAllViews()
+        return
+      }
+      if (found.length === 1) {
+        await startRouteTo(found[0])
+        return
+      }
+      candidates = found
+      setStatus('ok', `${found.length}件の候補`, '候補をタップして案内を開始してください。')
+      await refreshAllViews()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setStatus('err', '検索エラー', message)
+      await refreshAllViews()
+    }
+  }
+
+  const applyNavIntent = async (intent: NavIntent) => {
+    if (intent.action === 'stop') {
+      stopNavigation()
+      return
+    }
+    if (intent.action === 'change_mode' && intent.mode) {
+      await handleChangeTravelMode(intent.mode)
+      return
+    }
+    if (intent.action === 'navigate' && intent.destination) {
+      const nextMode = intent.mode ?? config.travelMode
+      setStatus('busy', `「${intent.destination}」を検索中…`)
+      await refreshAllViews()
+      try {
+        const found = await searchPlaces(intent.destination, fix, config)
+        if (found.length === 0) {
+          setStatus('err', '目的地未検出', `「${intent.destination}」が見つかりませんでした。`)
+          await refreshAllViews()
+          return
+        }
+        await startRouteTo(found[0], nextMode)
+        ui?.setActiveTab('nav')
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        setStatus('err', '目的地検索失敗', message)
+        await refreshAllViews()
+      }
+    }
+  }
+
+  const handleChangeTravelMode = async (mode: TravelMode) => {
+    config = { ...config, travelMode: mode }
+    await saveConfig(config, bridge)
+    ui?.syncSettingsForm(config)
+    if (route) {
+      await startRouteTo(route.destination, mode)
+    } else {
+      setStatus('ok', `移動手段: ${travelModeLabel(mode)}`)
+      await refreshAllViews()
+    }
+  }
+
+  const handleChangeMapProvider = async (provider: MapProvider) => {
+    if (provider === 'google' && !config.googleMapsApiKey.trim()) {
+      setStatus(
+        'err',
+        'Google APIキー未設定',
+        'Google Maps を使うには設定タブで Google Maps API Key を入力して保存してください。',
+      )
+      ui?.setActiveTab('settings')
+      await refreshAllViews()
+      return
+    }
+    config = { ...config, mapProvider: provider }
+    await saveConfig(config, bridge)
+    ui?.syncSettingsForm(config)
+    if (route) {
+      await startRouteTo(route.destination)
+    } else {
+      setStatus('ok', `地図: ${mapProviderShortLabel(resolveEffectiveMapProvider(config))}`)
+      await refreshAllViews()
+    }
+  }
+
+  const stopNavigation = () => {
+    stopSimulation()
+    route = null
+    progress = null
+    candidates = []
+    setStatus('ok', '案内終了')
+    void refreshAllViews()
+  }
+
+  // ---- ルート走行シミュレーション（GPS なし環境での動作確認用） ----------------
+  const stopSimulation = () => {
+    if (simTimer !== null) {
+      window.clearInterval(simTimer)
+      simTimer = null
+    }
+  }
+
+  const toggleSimulation = () => {
+    if (simTimer !== null) {
+      stopSimulation()
+      setStatus('ok', '走行デモ停止')
+      void refreshAllViews()
+      return
+    }
+    if (!route || route.polyline.length < 2) return
+    simPolyIndex = 0
+    setStatus('busy', '走行デモ中')
+    simTimer = window.setInterval(() => {
+      if (!route || route.polyline.length < 2) {
+        stopSimulation()
+        return
+      }
+      const nextIdx = Math.min(route.polyline.length - 1, simPolyIndex + 1)
+      const curPt = route.polyline[simPolyIndex]
+      const nextPt = route.polyline[nextIdx]
+      if (nextIdx > simPolyIndex) {
+        headingDeg = bearingDegrees(curPt, nextPt)
+      }
+      fix = { lat: nextPt.lat, lng: nextPt.lng, heading: headingDeg, speed: 3, timestamp: Date.now() }
+      simPolyIndex = nextIdx
+      if (simPolyIndex >= route.polyline.length - 1) {
+        stopSimulation()
+        setStatus('ok', '走行デモ到着')
+      }
+      scheduleMapRender()
+    }, 1200)
+    void refreshAllViews()
+  }
+
+  // ---- トーク & 音声入力 ----------------------------------------------------
+  const appendMessage = (role: 'user' | 'assistant', content: string, navIntent?: NavIntent) => {
+    chatHistory = [
+      ...chatHistory,
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role,
+        content,
+        timestamp: Date.now(),
+        navIntent,
+      },
+    ].slice(-30)
+    // 最新ページへ自動フォーカス
+    const pages = buildTalkPages()
+    talkPageIndex = Math.max(0, pages.length - 1)
+  }
+
+  const handleSendTalkText = async (text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+
+    const priorHistory = [...chatHistory]
+    appendMessage('user', trimmed)
+
+    const activeProfile = getActiveBackendProfile(config)
+    // AI バックエンド URL 未設定時でも直接的なナビ命令ならローカル解析で即応する
+    if (!activeProfile.endpointUrl.trim()) {
+      const localIntent = parseDirectVoiceCommand(trimmed)
+      if (localIntent) {
+        appendMessage('assistant', 'ローカル解析でナビ操作を実行します。', localIntent)
+        await refreshAllViews()
+        await applyNavIntent(localIntent)
+        return
+      }
+      appendMessage(
+        'assistant',
+        `AIバックエンド (${backendLabel(config.activeBackend)}) の URL が未設定です。設定タブで xangi または Muse の URL を入力してください。`,
+      )
+      setStatus('err', 'AI未設定')
+      await refreshAllViews()
+      return
+    }
+
+    voiceState = 'thinking'
+    setStatus('busy', `${backendLabel(config.activeBackend)} 応答待ち…`)
+    await refreshAllViews()
+
+    try {
+      const result = await sendChatMessage(
+        trimmed,
+        priorHistory,
+        { fix, route, travelMode: config.travelMode },
+        config,
+      )
+      voiceState = 'idle'
+      appendMessage('assistant', result.replyText, result.navIntent)
+      setStatus('ok', '応答受信')
+      await refreshAllViews()
+
+      if (result.navIntent && config.autoStartNavigationFromTalk) {
+        await applyNavIntent(result.navIntent)
+      }
+    } catch (error) {
+      voiceState = 'idle'
+      const message = error instanceof Error ? error.message : String(error)
+      appendMessage('assistant', `エラー: ${message}`)
+      setStatus('err', 'AI通信エラー', message)
+      await refreshAllViews()
+    }
+  }
+
+  const startVoiceRecording = async () => {
+    if (!bridge || voiceState !== 'idle') return
+    pcmChunks = []
+    voiceState = 'recording'
+    setStatus('busy', '音声録音中…')
+    await refreshAllViews()
+    try {
+      const source =
+        config.micSource === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses
+      const started = await bridge.audioControl(true, source)
+      if (!started) {
+        voiceState = 'idle'
+        setStatus('err', 'マイク開始失敗', 'G2 マイクを起動できませんでした。')
+        await refreshAllViews()
+      }
+    } catch (error) {
+      voiceState = 'idle'
+      setStatus('err', 'マイク例外', error instanceof Error ? error.message : String(error))
+      await refreshAllViews()
+    }
+  }
+
+  const stopVoiceRecordingAndSubmit = async () => {
+    if (!bridge || voiceState !== 'recording') return
+    try {
+      await bridge.audioControl(false)
+    } catch {
+      // 停止失敗時も収集済み PCM の文字起こしは試みる
+    }
+
+    const pcm = concatPcmChunks(pcmChunks)
+    pcmChunks = []
+    voiceState = 'transcribing'
+    setStatus('busy', '文字起こし中…')
+    await refreshAllViews()
+
+    try {
+      const transcript = await transcribePcm(pcm, config)
+      voiceState = 'idle'
+      await display.showTalkScreen(buildTalkHudTexts())
+      await handleSendTalkText(transcript)
+    } catch (error) {
+      voiceState = 'idle'
+      const message = error instanceof Error ? error.message : String(error)
+      setStatus('err', 'STTエラー', message)
+      await refreshAllViews()
+    }
+  }
+
+  const toggleVoiceRecording = async () => {
+    if (voiceState === 'recording') {
+      await stopVoiceRecordingAndSubmit()
+    } else if (voiceState === 'idle') {
+      await startVoiceRecording()
+    }
+  }
+
+  const cycleBackendPreset = async () => {
+    const order: BackendPreset[] = ['xangi', 'muse', 'custom']
+    const next = order[(order.indexOf(config.activeBackend) + 1) % order.length]
+    config = { ...config, activeBackend: next }
+    await saveConfig(config, bridge)
+    ui?.syncSettingsForm(config)
+    setStatus('ok', `AI切替: ${backendLabel(next)}`)
+    await refreshAllViews()
+  }
+
+  // ---- Companion UI 初期化 --------------------------------------------------
+  ui = mountCompanionUi(root, config, {
+    onSearchPlaces: handleSearchPlaces,
+    onSelectDestination: (place) => startRouteTo(place),
+    onChangeTravelMode: handleChangeTravelMode,
+    onChangeMapProvider: handleChangeMapProvider,
+    onToggleOrientation: () => {
+      config = {
+        ...config,
+        orientation: config.orientation === 'heading-up' ? 'north-up' : 'heading-up',
+      }
+      void saveConfig(config, bridge)
+      scheduleMapRender()
+    },
+    onChangeZoom: (delta) => {
+      const nextZoom = Math.max(MIN_MAP_ZOOM, Math.min(MAX_MAP_ZOOM, config.zoom + delta))
+      if (nextZoom === config.zoom) return
+      config = { ...config, zoom: nextZoom }
+      void saveConfig(config, bridge)
+      scheduleMapRender()
+    },
+    onStopNavigation: stopNavigation,
+    onToggleSimulation: toggleSimulation,
+    onOpenTalkOnG2: () => {
+      void display.showTalkScreen(buildTalkHudTexts()).then(() => refreshAllViews())
+    },
+    onBackToMapOnG2: () => {
+      void display.showMapScreen(buildMapHudTexts()).then(() => refreshAllViews())
+    },
+    onSendTalkText: handleSendTalkText,
+    onToggleVoiceRecording: toggleVoiceRecording,
+    onApplyNavIntent: applyNavIntent,
+    onClearChat: () => {
+      chatHistory = []
+      talkPageIndex = 0
+      void refreshAllViews()
+    },
+    onSaveConfig: async (next) => {
+      config = next
+      await saveConfig(config, bridge)
+      ui?.syncSettingsForm(config)
+      setStatus('ok', '設定を保存しました')
+      await refreshAllViews()
+    },
+  })
+
+  if (launchSource === 'appMenu') {
+    ui.setActiveTab('settings')
+  }
+
+  // ---- G2 初期画面構築 & イベント購読 ----------------------------------------
+  await display.initMapScreen(buildMapHudTexts())
+
+  if (bridge) {
+    bridge.onEvenHubEvent((event: EvenHubEvent) => {
+      // 1. マイク PCM フレーム蓄積
+      if (event.audioEvent && voiceState === 'recording') {
+        pcmChunks.push(event.audioEvent.audioPcm)
+        return
+      }
+
+      // 2. コンテキストメニュー選択
+      if (event.menuItemClickEvent) {
+        void handleMenuClick(event.menuItemClickEvent.itemID)
+        return
+      }
+
+      // 3. ジェスチャー（長押し・タップ・ダブルタップ・上下スワイプ）
+      const eventType =
+        event.sysEvent?.eventType ??
+        event.textEvent?.eventType ??
+        event.listEvent?.eventType
+
+      if (eventType === undefined) return
+      void handleGestureEvent(eventType)
+    })
+  }
+
+  const handleMenuClick = async (itemID?: number) => {
+    switch (itemID) {
+      case G2_MENU_ID.OPEN_TALK:
+        await display.showTalkScreen(buildTalkHudTexts())
+        ui?.setActiveTab('talk')
+        await refreshAllViews()
+        break
+      case G2_MENU_ID.BACK_TO_MAP:
+        await display.showMapScreen(buildMapHudTexts())
+        ui?.setActiveTab('nav')
+        await refreshAllViews()
+        break
+      case G2_MENU_ID.MODE_WALKING:
+        await handleChangeTravelMode('walking')
+        break
+      case G2_MENU_ID.MODE_DRIVING:
+        await handleChangeTravelMode('driving')
+        break
+      case G2_MENU_ID.MODE_CYCLING:
+        await handleChangeTravelMode('cycling')
+        break
+      case G2_MENU_ID.MODE_TRANSIT:
+        await handleChangeTravelMode('transit')
+        break
+      case G2_MENU_ID.TOGGLE_MAP_PROVIDER:
+        await handleChangeMapProvider(config.mapProvider === 'osm' ? 'google' : 'osm')
+        break
+      case G2_MENU_ID.TOGGLE_ORIENTATION:
+        config = {
+          ...config,
+          orientation: config.orientation === 'heading-up' ? 'north-up' : 'heading-up',
+        }
+        await saveConfig(config, bridge)
+        scheduleMapRender()
+        break
+      case G2_MENU_ID.STOP_NAVIGATION:
+        stopNavigation()
+        break
+      case G2_MENU_ID.TOGGLE_RECORDING:
+        await toggleVoiceRecording()
+        break
+      case G2_MENU_ID.CYCLE_BACKEND:
+        await cycleBackendPreset()
+        break
+      case G2_MENU_ID.CLEAR_CHAT:
+        chatHistory = []
+        talkPageIndex = 0
+        await refreshAllViews()
+        break
+    }
+  }
+
+  const handleGestureEvent = async (eventType: OsEventTypeList) => {
+    // 長押し開始→録音、離す→文字起こし＆送信（マップ/トーク両画面共通）
+    if (eventType === OsEventTypeList.LONG_PRESS_EVENT) {
+      await startVoiceRecording()
+      return
+    }
+    if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+      if (voiceState === 'recording') {
+        await stopVoiceRecordingAndSubmit()
+      }
+      return
+    }
+
+    if (display.getScreenMode() === 'map') {
+      if (eventType === OsEventTypeList.SCROLL_TOP_EVENT) {
+        const nextZoom = Math.min(MAX_MAP_ZOOM, config.zoom + 1)
+        if (nextZoom !== config.zoom) {
+          config = { ...config, zoom: nextZoom }
+          void saveConfig(config, bridge)
+          scheduleMapRender()
+        }
+      } else if (eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+        const nextZoom = Math.max(MIN_MAP_ZOOM, config.zoom - 1)
+        if (nextZoom !== config.zoom) {
+          config = { ...config, zoom: nextZoom }
+          void saveConfig(config, bridge)
+          scheduleMapRender()
+        }
+      } else if (eventType === OsEventTypeList.CLICK_EVENT) {
+        await display.showTalkScreen(buildTalkHudTexts())
+        ui?.setActiveTab('talk')
+        await refreshAllViews()
+      } else if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+        await handleChangeTravelMode(nextTravelMode(config.travelMode))
+      }
+      return
+    }
+
+    // トーク画面でのジェスチャー
+    if (eventType === OsEventTypeList.SCROLL_TOP_EVENT) {
+      talkPageIndex = Math.max(0, talkPageIndex - 1)
+      await display.updateTalkTexts(buildTalkHudTexts())
+    } else if (eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+      const pages = buildTalkPages()
+      talkPageIndex = Math.min(pages.length - 1, talkPageIndex + 1)
+      await display.updateTalkTexts(buildTalkHudTexts())
+    } else if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      await display.showMapScreen(buildMapHudTexts())
+      ui?.setActiveTab('nav')
+      await refreshAllViews()
+    }
+  }
+
+  // ---- 位置情報（GPS）購読 ---------------------------------------------------
+  const applyLocationUpdate = (next: {
+    lat: number
+    lng: number
+    heading?: number
+    speed?: number
+    accuracy?: number
+  }) => {
+    if (simTimer !== null) return
+    const updated: GeoFix = {
+      lat: next.lat,
+      lng: next.lng,
+      heading: next.heading,
+      speed: next.speed,
+      accuracy: next.accuracy,
+      timestamp: Date.now(),
+    }
+
+    // 進行方向は有効な GPS heading を優先し、無ければ 3m 以上動いた軌跡から算出する
+    if (
+      typeof updated.heading === 'number' &&
+      Number.isFinite(updated.heading) &&
+      updated.heading >= 0 &&
+      (updated.speed === undefined || updated.speed >= 0.4)
+    ) {
+      headingDeg = updated.heading
+    } else if (prevFixForHeading && distanceMeters(prevFixForHeading, updated) >= 3) {
+      headingDeg = bearingDegrees(prevFixForHeading, updated)
+    }
+
+    prevFixForHeading = updated
+    fix = updated
+    hasRealGpsFix = true
+    scheduleMapRender()
+  }
+
+  if (bridge) {
+    try {
+      const initialLoc = await bridge.getAppLocation({
+        accuracy: AppLocationAccuracy.High,
+        timeoutMs: 5000,
+      })
+      if (initialLoc) {
+        applyLocationUpdate({
+          lat: initialLoc.latitude,
+          lng: initialLoc.longitude,
+          heading: initialLoc.heading,
+          speed: initialLoc.speed,
+          accuracy: initialLoc.accuracy,
+        })
+      }
+      await bridge.startAppLocationUpdates({
+        accuracy: AppLocationAccuracy.High,
+        intervalMs: 1500,
+        distanceFilter: 3,
+      })
+      bridge.onAppLocationChanged((loc) => {
+        applyLocationUpdate({
+          lat: loc.latitude,
+          lng: loc.longitude,
+          heading: loc.heading,
+          speed: loc.speed,
+          accuracy: loc.accuracy,
+        })
+      })
+    } catch (error) {
+      console.warn('Even App Location 初期化失敗', error)
+    }
+  } else if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+    navigator.geolocation.watchPosition(
+      (pos) => {
+        applyLocationUpdate({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          heading: pos.coords.heading ?? undefined,
+          speed: pos.coords.speed ?? undefined,
+          accuracy: pos.coords.accuracy,
+        })
+      },
+      () => {
+        // ブラウザの位置拒否時は東京駅仮座標のまま継続
+      },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 8000 },
+    )
+  }
+
+  // 時計更新タイマー（15 秒ごと）
+  window.setInterval(() => {
+    void refreshAllViews()
+  }, 15_000)
+
+  await refreshAllViews()
+}
+
+/** テキストを指定文字数上限で自然な改行位置ごとにページ分割する。 */
+function splitTextIntoPages(text: string, maxChars: number): string[] {
+  const lines = text.split('\n')
+  const pages: string[] = []
+  let current = ''
+
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line
+    if (candidate.length <= maxChars) {
+      current = candidate
+      continue
+    }
+    if (current) pages.push(current)
+    if (line.length <= maxChars) {
+      current = line
+    } else {
+      for (let i = 0; i < line.length; i += maxChars) {
+        pages.push(line.slice(i, i + maxChars))
+      }
+      current = ''
+    }
+  }
+  if (current) pages.push(current)
+  return pages.length > 0 ? pages : [' ']
+}
+
+function truncate(text: string, maxLen: number): string {
+  return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text
+}
+
+void bootstrap()
