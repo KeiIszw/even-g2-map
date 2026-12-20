@@ -12,11 +12,14 @@
 import { backendLabel, isBackendConfigured } from './config.ts'
 import { MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
+import { PhoneMapController } from './phone-map.ts'
 import { effectiveSttLabel, resolveEffectiveSttProvider, type EffectiveSttProvider } from './stt.ts'
 import type {
   AppConfig,
   BackendPreset,
   ChatMessage,
+  GeoFix,
+  LatLng,
   MapProvider,
   NavIntent,
   PlaceResult,
@@ -32,6 +35,8 @@ export type CompanionTab = 'nav' | 'talk' | 'settings'
 export interface CompanionHandlers {
   onSearchPlaces: (query: string) => Promise<void>
   onSelectDestination: (place: PlaceResult) => Promise<void>
+  /** スマホ地図の長押し地点を目的地としてルート案内を開始する。 */
+  onPickDestinationOnMap: (coord: LatLng) => Promise<void>
   onChangeTravelMode: (mode: TravelMode) => Promise<void>
   onChangeMapProvider: (provider: MapProvider) => Promise<void>
   onToggleOrientation: () => void
@@ -54,6 +59,10 @@ export interface CompanionViewState {
   bannerText: string
   config: AppConfig
   hudTexts: MapHudTexts
+  /** 現在地（スマホ地図の現在地マーカー用）。 */
+  fix: GeoFix
+  /** 実 GPS 座標を 1 回以上受信済みか（初回受信時にスマホ地図を自動センタリングする）。 */
+  hasRealGpsFix: boolean
   candidates: PlaceResult[]
   route: RoutePlan | null
   chatHistory: ChatMessage[]
@@ -101,12 +110,24 @@ export function mountCompanionUi(
 
       <!-- ナビ / 地図タブ -->
       <section id="panel-nav" class="panel active">
+        <div class="card map-card">
+          <div class="card-title">地図</div>
+          <p class="hint">地図を長押しすると、その地点を目的地に設定します</p>
+          <div id="phone-map" class="phone-map"></div>
+          <div class="row-wrap" style="margin-top:8px;">
+            <button type="button" id="btn-recenter">現在地へ</button>
+          </div>
+        </div>
+
+        <details open class="hud-details">
+        <summary>G2 HUD プレビュー</summary>
         <div class="hud-preview" aria-label="G2 HUD プレビュー（576×288）">
           <div id="hud-turn" class="hud-zone hud-turn" style="${hudZoneStyle(MAP_HUD_LAYOUT.turn)}"></div>
           <div id="hud-status" class="hud-zone hud-status" style="${hudZoneStyle(MAP_HUD_LAYOUT.status)}"></div>
           <div id="hud-footer" class="hud-zone hud-footer" style="${hudZoneStyle(MAP_HUD_LAYOUT.footer)}"></div>
           <canvas id="map-preview" class="hud-zone hud-map" width="160" height="124" style="${hudZoneStyle(MAP_HUD_LAYOUT.map)}"></canvas>
         </div>
+        </details>
 
         <div class="card">
           <div class="card-title">目的地を検索</div>
@@ -332,6 +353,12 @@ export function mountCompanionUi(
   let draftConfig: AppConfig = structuredClone(initialConfig)
   let editingPreset: BackendPreset = draftConfig.activeBackend
 
+  // スマホ用インタラクティブ地図（長押しで目的地設定）
+  const phoneMap = new PhoneMapController(q<HTMLDivElement>('#phone-map'), {
+    onLongPressLocation: (coord) => void handlers.onPickDestinationOnMap(coord),
+  })
+  q<HTMLButtonElement>('#btn-recenter').addEventListener('click', () => phoneMap.recenter())
+
   const setActiveTab = (tab: CompanionTab) => {
     root.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tab)
@@ -339,6 +366,8 @@ export function mountCompanionUi(
     root.querySelectorAll<HTMLElement>('.panel').forEach((panel) => {
       panel.classList.toggle('active', panel.id === `panel-${tab}`)
     })
+    // 非表示中は Leaflet がサイズ 0 で初期化されタイルが欠けるため、表示切替後に再計測する
+    if (tab === 'nav') window.setTimeout(() => phoneMap.invalidateSize(), 0)
   }
 
   root.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
@@ -486,6 +515,7 @@ export function mountCompanionUi(
       bannerEl.style.display = 'none'
     }
 
+    phoneMap.sync({ fix: state.fix, hasRealGpsFix: state.hasRealGpsFix, route: state.route })
     hudStatus.textContent = state.hudTexts.status
     hudTurn.textContent = state.hudTexts.turn
     hudFooter.textContent = state.hudTexts.footer

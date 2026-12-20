@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDefaultConfig } from '../src/config.ts'
 import { parseGoogleRoutesResponse } from '../src/maps-google.ts'
-import { parseOsrmRouteResponse } from '../src/maps-osm.ts'
+import { parseOsrmRouteResponse, reverseGeocodeOsm } from '../src/maps-osm.ts'
 import { resolveEffectiveMapProvider } from '../src/maps.ts'
 
 test('resolveEffectiveMapProvider defaults to osm and falls back to osm when google key is empty', () => {
@@ -129,4 +129,36 @@ test('parseGoogleRoutesResponse extracts TRANSIT line and stop details', () => {
   assert.equal(plan.steps[0].transit?.departureStop, '東京')
   assert.equal(plan.steps[0].transit?.arrivalStop, '渋谷')
   assert.match(plan.steps[0].instruction, /12:15発 JY \(東京→渋谷\)/)
+})
+
+test('reverseGeocodeOsm extracts the place name and falls back to coordinates on failure', async () => {
+  const coord = { lat: 35.6812, lng: 139.7671 }
+  let requestedUrl = ''
+  const ok = (async (url: string) => {
+    requestedUrl = url
+    return new Response(
+      JSON.stringify({ name: '東京駅', display_name: '東京駅, 千代田区, 東京都, 日本' }),
+      { status: 200 },
+    )
+  }) as unknown as typeof fetch
+  const place = await reverseGeocodeOsm(coord, ok)
+  assert.equal(place.name, '東京駅')
+  assert.equal(place.address, '東京駅, 千代田区, 東京都, 日本')
+  assert.deepEqual(place.location, coord)
+  assert.match(requestedUrl, /nominatim\.openstreetmap\.org\/reverse\?.*format=jsonv2/)
+
+  const fallbackName = (async () =>
+    new Response(JSON.stringify({ name: '', display_name: '' }), { status: 200 })) as unknown as typeof fetch
+  const failing = (async () => {
+    throw new Error('offline')
+  }) as unknown as typeof fetch
+  for (const impl of [fallbackName, failing]) {
+    const fallback = await reverseGeocodeOsm(coord, impl)
+    assert.deepEqual(fallback, {
+      name: '指定地点',
+      address: '35.68120, 139.76710',
+      location: coord,
+      provider: 'osm',
+    })
+  }
 })

@@ -18,6 +18,8 @@ import {
   CreateStartUpPageContainer,
   ImageContainerProperty,
   ImageRawDataUpdate,
+  ListContainerProperty,
+  ListItemContainerProperty,
   MenuContainerProperty,
   MenuItemProperty,
   RebuildPageContainer,
@@ -26,15 +28,13 @@ import {
   type EvenAppBridge,
 } from '@evenrealities/even_hub_sdk'
 import type { RenderedMapFrame } from './map-renderer.ts'
-import type { ScreenMode } from './types.ts'
+import type { ScreenMode, TravelMode } from './types.ts'
 
 /** G2 コンテキストメニューの項目 ID（非ゼロ・ページ内一意の規約に従う）。 */
 export const G2_MENU_ID = {
   OPEN_TALK: 1,
-  MODE_WALKING: 2,
-  MODE_DRIVING: 3,
-  MODE_CYCLING: 4,
-  MODE_TRANSIT: 5,
+  // 移動方法 4 項目は 1 項目（移動方法選択画面への入口）にまとめた。ID 2〜5 は欠番のまま残す。
+  OPEN_MODE_SELECT: 2,
   TOGGLE_MAP_PROVIDER: 6,
   TOGGLE_ORIENTATION: 7,
   STOP_NAVIGATION: 8,
@@ -42,7 +42,14 @@ export const G2_MENU_ID = {
   TOGGLE_RECORDING: 11,
   CYCLE_BACKEND: 12,
   CLEAR_CHAT: 13,
+  BACK_FROM_MODE: 14,
 } as const
+
+/** 移動方法選択リストの項目順（リストの選択 index と 1 対 1 で対応する）。 */
+export const MODE_SELECT_ORDER: readonly TravelMode[] = ['walking', 'driving', 'cycling', 'transit']
+
+/** 移動方法選択リストの表示ラベル（`MODE_SELECT_ORDER` と同順）。 */
+const MODE_SELECT_LABELS = ['徒歩', '車', '自転車', '公共交通'] as const
 
 /** マップ画面テキスト 3 枠の内容（右上ステータス / 左上ターン案内 / 左下フッタ）。 */
 export interface MapHudTexts {
@@ -184,6 +191,33 @@ export class G2DisplayController {
     this.lastTexts.set(10, texts.header)
     this.lastTexts.set(11, texts.body)
     this.lastTexts.set(12, texts.footer)
+  }
+
+  /**
+   * 移動方法選択画面（見出し + 4 項目リスト）へ切り替える（`rebuildPageContainer`）。
+   * 地図画像の送信予約は破棄する（画面が変わると画像コンテナが無くなるため）。
+   *
+   * @param currentMode 現在の移動方法（リスト上で `● ` を付けて示す）
+   */
+  async showModeSelectScreen(currentMode: TravelMode): Promise<void> {
+    this.queuedFrame = null
+    this.currentScreen = 'mode-select'
+    this.lastTexts.clear()
+    this.lastMapHash = -1
+
+    if (!this.bridge) {
+      this.initialized = true
+      return
+    }
+    const payload = buildModeSelectPagePayload(currentMode)
+    if (!this.initialized) {
+      const result = await this.bridge.createStartUpPageContainer(
+        new CreateStartUpPageContainer(payload),
+      )
+      this.initialized = result === 0
+    } else {
+      await this.bridge.rebuildPageContainer(new RebuildPageContainer(payload))
+    }
   }
 
   /** マップ画面の 3 つのテキスト領域（ステータス/ターン/フッタ）を差分のみ更新する。 */
@@ -352,10 +386,7 @@ export function buildMapPagePayload(texts: MapHudTexts) {
     menuObject: new MenuContainerProperty({
       menuItems: [
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_TALK, itemName: 'トーク画面' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_WALKING, itemName: '移動: 徒歩' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_DRIVING, itemName: '移動: 車' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_CYCLING, itemName: '移動: 自転車' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_TRANSIT, itemName: '移動: 公共交通' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_MODE_SELECT, itemName: '移動方法' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_MAP_PROVIDER, itemName: '地図切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_ORIENTATION, itemName: '向き切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.STOP_NAVIGATION, itemName: '案内終了' }),
@@ -414,12 +445,63 @@ export function buildTalkPagePayload(texts: TalkHudTexts) {
         new MenuItemProperty({ itemID: G2_MENU_ID.BACK_TO_MAP, itemName: '地図に戻る' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_RECORDING, itemName: '音声 開始/停止' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.CYCLE_BACKEND, itemName: 'AI切替' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_WALKING, itemName: '移動: 徒歩' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_DRIVING, itemName: '移動: 車' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_CYCLING, itemName: '移動: 自転車' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.MODE_TRANSIT, itemName: '移動: 公共交通' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_MODE_SELECT, itemName: '移動方法' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.CLEAR_CHAT, itemName: '会話クリア' }),
       ],
+    }),
+  }
+}
+
+/**
+ * 移動方法選択画面（見出しテキスト + 4 項目リスト）のコンテナ構成を返す。
+ *
+ * リストが唯一のイベント捕捉コンテナ（SDK 規約: 1 ページ 1 つ）。現在の移動方法の項目だけ
+ * 先頭に `● ` を付け、選択位置と現在値を区別できるようにする。
+ *
+ * @param currentMode 現在の移動方法
+ */
+export function buildModeSelectPagePayload(currentMode: TravelMode) {
+  const itemName = MODE_SELECT_LABELS.map((label, index) =>
+    MODE_SELECT_ORDER[index] === currentMode ? `● ${label}` : label,
+  )
+  return {
+    containerTotalNum: 2,
+    textObject: [
+      new TextContainerProperty({
+        xPosition: 24,
+        yPosition: 12,
+        width: 528,
+        height: 36,
+        paddingLength: 2,
+        containerID: 20,
+        containerName: 'mode-header',
+        content: '移動方法を選択',
+        textColor: 3,
+        zOrderIndex: 1,
+        isEventCapture: 0,
+      }),
+    ],
+    listObject: [
+      new ListContainerProperty({
+        xPosition: 24,
+        yPosition: 56,
+        width: 528,
+        height: 216,
+        paddingLength: 4,
+        containerID: 21,
+        containerName: 'mode-list',
+        itemContainer: new ListItemContainerProperty({
+          itemCount: MODE_SELECT_ORDER.length,
+          itemWidth: 520,
+          isItemSelectBorderEn: 1,
+          itemName,
+        }),
+        isEventCapture: 1,
+        zOrderIndex: 2,
+      }),
+    ],
+    menuObject: new MenuContainerProperty({
+      menuItems: [new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_MODE, itemName: '戻る' })],
     }),
   }
 }

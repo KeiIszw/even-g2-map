@@ -359,3 +359,49 @@ button:disabled {
   border: 1px solid var(--border);
   color: var(--text);
 }
+
+/* スマホ用インタラクティブ地図（Leaflet）。高さは固定し、親カードの幅いっぱいに広げる。 */
+.phone-map {
+  height: 260px;
+  width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  /* 長押し中のテキスト選択・iOS のコールアウト表示を抑止する */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* 折りたたみ可能な G2 HUD プレビュー */
+.hud-details {
+  margin-bottom: 10px;
+}
+
+.hud-details > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+
+/* CSS だけで描く目的地ピン（Leaflet 既定の PNG アイコンに依存しない）。 */
+.map-pin span {
+  display: block;
+  width: 18px;
+  height: 18px;
+  margin: 0 3px;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+.map-pin-dest span {
+  background: #d93025;
+}
+
+/* 長押し直後の一時ピン（目的地確定前の視覚フィードバック） */
+.map-pin-press span {
+  background: #f9ab00;
+}

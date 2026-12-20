@@ -29,7 +29,13 @@ import {
   saveConfig,
   travelModeLabel,
 } from './config.ts'
-import { G2_MENU_ID, G2DisplayController, type MapHudTexts, type TalkHudTexts } from './g2-ui.ts'
+import {
+  G2_MENU_ID,
+  G2DisplayController,
+  MODE_SELECT_ORDER,
+  type MapHudTexts,
+  type TalkHudTexts,
+} from './g2-ui.ts'
 import {
   bearingDegrees,
   computeNavProgress,
@@ -45,6 +51,7 @@ import {
   computeRoute,
   mapProviderShortLabel,
   resolveEffectiveMapProvider,
+  reverseGeocode,
   searchPlaces,
 } from './maps.ts'
 import {
@@ -60,6 +67,7 @@ import type {
   BackendPreset,
   ChatMessage,
   GeoFix,
+  LatLng,
   MapProvider,
   NavIntent,
   NavProgress,
@@ -200,12 +208,8 @@ async function bootstrap(): Promise<void> {
     const status = `${clockLabel()} ${modeLabel} ${provider}`
 
     if (!route) {
-      const orient = config.orientation === 'heading-up' ? '進行上' : '北上'
-      return {
-        status,
-        turn: '目的地未設定\n長押し: 音声',
-        footer: `Z${config.zoom} ${orient}`,
-      }
+      // 操作ガイドやズーム/向きは運転視界の邪魔なので出さない（footer の空白は透過表示）
+      return { status, turn: '目的地未設定', footer: ' ' }
     }
 
     if (progress?.arrived) {
@@ -316,6 +320,8 @@ async function bootstrap(): Promise<void> {
       bannerText,
       config,
       hudTexts: mapTexts,
+      fix,
+      hasRealGpsFix,
       candidates,
       route,
       chatHistory,
@@ -708,6 +714,17 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  /**
+   * スマホ地図の長押し地点を逆ジオコーディングし、そのままルート案内を開始する。
+   * 逆引きに失敗しても座標フォールバック地点で案内できる（例外にならない）。
+   */
+  const handlePickDestinationOnMap = async (coord: LatLng) => {
+    setStatus('busy', '地点を確認中…')
+    await refreshAllViews()
+    const place = await reverseGeocode(coord, config)
+    await startRouteTo(place)
+  }
+
   const cycleBackendPreset = async () => {
     const order: BackendPreset[] = ['xangi', 'muse', 'custom']
     const next = order[(order.indexOf(config.activeBackend) + 1) % order.length]
@@ -722,6 +739,7 @@ async function bootstrap(): Promise<void> {
   ui = mountCompanionUi(root, config, {
     onSearchPlaces: handleSearchPlaces,
     onSelectDestination: (place) => startRouteTo(place),
+    onPickDestinationOnMap: handlePickDestinationOnMap,
     onChangeTravelMode: handleChangeTravelMode,
     onChangeMapProvider: handleChangeMapProvider,
     onToggleOrientation: () => {
@@ -791,9 +809,54 @@ async function bootstrap(): Promise<void> {
         event.textEvent?.eventType ??
         event.listEvent?.eventType
 
+      // 移動方法選択リストは選択確定をスクロールと区別して index 付きで処理する
+      if (display.getScreenMode() === 'mode-select') {
+        void handleModeSelectEvent(event)
+        return
+      }
+
       if (eventType === undefined) return
       void handleGestureEvent(eventType)
     })
+  }
+
+  /** 移動方法選択画面を開く直前の画面（確定・戻る操作でここへ戻る）。 */
+  let modeSelectReturnScreen: 'map' | 'talk' = 'map'
+
+  /** 移動方法選択画面を閉じ、開く前の画面（地図またはトーク）へ戻る。 */
+  const returnFromModeSelect = async () => {
+    if (modeSelectReturnScreen === 'talk') {
+      await display.showTalkScreen(buildTalkHudTexts())
+      ui?.setActiveTab('talk')
+    } else {
+      await display.showMapScreen(buildMapHudTexts())
+      ui?.setActiveTab('nav')
+    }
+    await refreshAllViews()
+  }
+
+  /**
+   * 移動方法選択画面でのイベント処理。
+   * リストの選択確定（CLICK_EVENT、または eventType 省略かつ index あり）だけを採用し、
+   * SCROLL_TOP/BOTTOM はリスト内カーソル移動なので無視する。ダブルタップは変更せず戻る。
+   */
+  const handleModeSelectEvent = async (event: EvenHubEvent) => {
+    const eventType =
+      event.listEvent?.eventType ?? event.sysEvent?.eventType ?? event.textEvent?.eventType
+    if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      await returnFromModeSelect()
+      return
+    }
+    const list = event.listEvent
+    if (!list) return
+    const isConfirm =
+      eventType === OsEventTypeList.CLICK_EVENT ||
+      (eventType === undefined && list.currentSelectItemIndex !== undefined)
+    if (!isConfirm) return
+    const selected = MODE_SELECT_ORDER[list.currentSelectItemIndex ?? 0]
+    if (!selected) return
+    await returnFromModeSelect()
+    await handleChangeTravelMode(selected)
   }
 
   const handleMenuClick = async (itemID?: number) => {
@@ -808,17 +871,14 @@ async function bootstrap(): Promise<void> {
         ui?.setActiveTab('nav')
         await refreshAllViews()
         break
-      case G2_MENU_ID.MODE_WALKING:
-        await handleChangeTravelMode('walking')
+      case G2_MENU_ID.OPEN_MODE_SELECT: {
+        const current = display.getScreenMode()
+        if (current === 'map' || current === 'talk') modeSelectReturnScreen = current
+        await display.showModeSelectScreen(config.travelMode)
         break
-      case G2_MENU_ID.MODE_DRIVING:
-        await handleChangeTravelMode('driving')
-        break
-      case G2_MENU_ID.MODE_CYCLING:
-        await handleChangeTravelMode('cycling')
-        break
-      case G2_MENU_ID.MODE_TRANSIT:
-        await handleChangeTravelMode('transit')
+      }
+      case G2_MENU_ID.BACK_FROM_MODE:
+        await returnFromModeSelect()
         break
       case G2_MENU_ID.TOGGLE_MAP_PROVIDER:
         await handleChangeMapProvider(config.mapProvider === 'osm' ? 'google' : 'osm')

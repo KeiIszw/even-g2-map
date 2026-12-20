@@ -26,8 +26,8 @@ export type MicSource = 'glasses' | 'phone'
 /** 地図の向き。進行方向上向き（純正 Navigate 風）または北上固定。 */
 export type MapOrientation = 'heading-up' | 'north-up'
 
-/** G2 側の表示画面モード。 */
-export type ScreenMode = 'map' | 'talk'
+/** G2 側の表示画面モード。`mode-select` は移動方法の選択リスト画面。 */
+export type ScreenMode = 'map' | 'talk' | 'mode-select'
 
 /** 単一のバックエンド接続設定（OpenAI 互換 /v1/chat/completions 契約）。 */
 export interface BackendProfile {

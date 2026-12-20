@@ -8,7 +8,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { validateEvenHubPageContainer } from '@evenrealities/even_hub_sdk'
-import { buildMapPagePayload, buildTalkPagePayload } from '../src/g2-ui.ts'
+import {
+  buildMapPagePayload,
+  buildModeSelectPagePayload,
+  buildTalkPagePayload,
+  G2_MENU_ID,
+  MODE_SELECT_ORDER,
+} from '../src/g2-ui.ts'
 
 /** 2 つの矩形が 1px 以上重なるか。 */
 function overlaps(
@@ -79,4 +85,33 @@ test('talk page container passes Even Hub SDK validation', () => {
   assert.deepEqual(validation, { valid: true })
   const eventCaptures = payload.textObject.filter((t) => t.isEventCapture === 1)
   assert.equal(eventCaptures.length, 1)
+})
+
+test('map and talk menus collapse the four travel modes into one 移動方法 item', () => {
+  const mapItems = mapPayload().menuObject.menuItems?.map((m) => m.itemName)
+  assert.deepEqual(mapItems, ['トーク画面', '移動方法', '地図切替', '向き切替', '案内終了'])
+
+  const talk = buildTalkPagePayload({ header: 'h', body: 'b', footer: 'f' })
+  const talkItems = talk.menuObject.menuItems?.map((m) => m.itemName)
+  assert.deepEqual(talkItems, ['地図に戻る', '音声 開始/停止', 'AI切替', '移動方法', '会話クリア'])
+
+  for (const items of [mapItems, talkItems]) {
+    assert.equal(items?.some((name) => name?.startsWith('移動:')), false)
+  }
+})
+
+test('mode select page passes SDK validation with 4 items and marks the current mode', () => {
+  const payload = buildModeSelectPagePayload('driving')
+  assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
+  assert.equal(payload.containerTotalNum, 2)
+  assert.deepEqual(MODE_SELECT_ORDER, ['walking', 'driving', 'cycling', 'transit'])
+
+  const list = payload.listObject[0].itemContainer
+  assert.equal(list?.itemCount, 4)
+  assert.deepEqual(list?.itemName, ['徒歩', '● 車', '自転車', '公共交通'])
+  assert.equal(payload.listObject[0].isEventCapture, 1)
+  assert.deepEqual(
+    payload.menuObject.menuItems?.map((m) => [m.itemID, m.itemName]),
+    [[G2_MENU_ID.BACK_FROM_MODE, '戻る']],
+  )
 })

@@ -85,6 +85,47 @@ export async function searchPlacesOsm(
 }
 
 /**
+ * Nominatim の逆ジオコーディングで、地図上の 1 点を目的地候補（施設名/住所）へ変換する。
+ *
+ * 長押し選択は「必ず目的地として使える」ことが重要なため、通信失敗・名称なし・不正な
+ * レスポンスでも例外にせず座標表記のフォールバック地点を返す。
+ *
+ * @param coord 逆引きする座標
+ * @param fetchImpl テスト差し替え用 fetch
+ * @returns 地点（名称が取れなければ「指定地点」＋座標文字列）
+ */
+export async function reverseGeocodeOsm(
+  coord: LatLng,
+  fetchImpl: typeof fetch = fetch,
+): Promise<PlaceResult> {
+  const coordLabel = `${coord.lat.toFixed(5)}, ${coord.lng.toFixed(5)}`
+  const fallback: PlaceResult = {
+    name: '指定地点',
+    address: coordLabel,
+    location: coord,
+    provider: 'osm',
+  }
+  try {
+    const params = new URLSearchParams({
+      lat: coord.lat.toFixed(6),
+      lon: coord.lng.toFixed(6),
+      format: 'jsonv2',
+      'accept-language': 'ja',
+    })
+    const res = await fetchImpl(`https://nominatim.openstreetmap.org/reverse?${params.toString()}`)
+    if (!res.ok) return fallback
+    const item = (await res.json()) as NominatimItem
+    const display = (item.display_name ?? '').trim()
+    // name は施設名。道路・住所のみの地点では空なので display_name の先頭要素で補う。
+    const name = (item.name ?? '').trim() || display.split(',')[0]?.trim() || ''
+    if (!name) return fallback
+    return { name, address: display || coordLabel, location: coord, provider: 'osm' }
+  } catch {
+    return fallback
+  }
+}
+
+/**
  * OpenStreetMap（OSRM）で出発地から目的地までのルートを検索する。
  *
  * @param origin 出発地座標
