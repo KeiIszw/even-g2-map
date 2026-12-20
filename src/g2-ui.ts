@@ -24,10 +24,12 @@ import {
   ListItemContainerProperty,
   MenuContainerProperty,
   MenuItemProperty,
+  OsEventTypeList,
   RebuildPageContainer,
   TextContainerProperty,
   TextContainerUpgrade,
   type EvenAppBridge,
+  type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk'
 import type { RenderedMapFrame } from './map-renderer.ts'
 import type { RouteOptions, RoutePlan, ScreenMode, TravelMode } from './types.ts'
@@ -95,6 +97,26 @@ export const GESTURE_ICONS = {
   doubleTap: '◎',
   hold: '○━',
 } as const
+
+/**
+ * EvenHubEvent の sysEvent / textEvent / listEvent から正規化済み `OsEventTypeList` を取り出す。
+ *
+ * Even G2 実機の protobuf (proto3) では `CLICK_EVENT` が既定値 `0` のため、ワンタップ時に
+ * `eventType` フィールド自体が省略され `undefined` として届く（xangi-even-g2 / xangi-google-tasks
+ * で実機確認済み）。そのため、エンベロープ自体が存在するのに `eventType` が未定義の場合は
+ * `OsEventTypeList.CLICK_EVENT` として扱う。
+ *
+ * @param event `bridge.onEvenHubEvent` から届いたイベント
+ * @returns 正規化済みイベント種別。ジェスチャー系エンベロープが無ければ undefined
+ */
+export function resolveGestureEventType(
+  event: Pick<EvenHubEvent, 'sysEvent' | 'textEvent' | 'listEvent'>,
+): OsEventTypeList | undefined {
+  const envelope = event.sysEvent ?? event.textEvent ?? event.listEvent
+  if (!envelope) return undefined
+  const raw = envelope.eventType ?? OsEventTypeList.CLICK_EVENT
+  return OsEventTypeList.fromJson(raw) ?? undefined
+}
 
 /**
  * マップ画面の各領域（576×288 座標系）。運転視界の中央上〜中段（y:0..204）を空ける。

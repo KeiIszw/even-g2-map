@@ -39,6 +39,7 @@ import {
   GESTURE_ICONS,
   MAX_ROUTE_LIST_ITEMS,
   MODE_SELECT_ORDER,
+  resolveGestureEventType,
   type MapHudTexts,
   type TalkHudTexts,
 } from './g2-ui.ts'
@@ -1038,11 +1039,6 @@ async function bootstrap(): Promise<void> {
       }
 
       // 3. ジェスチャー（長押し・タップ・ダブルタップ・上下スワイプ）
-      const eventType =
-        event.sysEvent?.eventType ??
-        event.textEvent?.eventType ??
-        event.listEvent?.eventType
-
       // 移動方法選択リストは選択確定をスクロールと区別して index 付きで処理する
       if (display.getScreenMode() === 'mode-select') {
         void handleModeSelectEvent(event)
@@ -1055,6 +1051,7 @@ async function bootstrap(): Promise<void> {
         return
       }
 
+      const eventType = resolveGestureEventType(event)
       if (eventType === undefined) return
       void handleGestureEvent(eventType)
     })
@@ -1197,18 +1194,37 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  /** ダブルタップや長押し解除の直後に届くゴースト単発クリックを無視するためのガード期限(ms)。 */
+  let ignoreSingleClickUntil = 0
+  const GESTURE_CLICK_GUARD_MS = 450
+
   const handleGestureEvent = async (eventType: OsEventTypeList) => {
+    const now = Date.now()
     // 長押し開始→録音、離す→文字起こし→確認画面（マップ/トーク両画面共通）。
     // 確認中の長押しは認識結果を捨てた録り直し。
     if (eventType === OsEventTypeList.LONG_PRESS_EVENT) {
+      ignoreSingleClickUntil = now + GESTURE_CLICK_GUARD_MS
       if (voiceState === 'confirming') await rerecordFromConfirmation()
       else await startVoiceRecording()
       return
     }
     if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+      ignoreSingleClickUntil = now + GESTURE_CLICK_GUARD_MS
       if (voiceState === 'recording' && !browserSpeechActive) {
         await stopVoiceRecordingAndSubmit()
       }
+      return
+    }
+
+    if (
+      eventType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+      eventType === OsEventTypeList.SCROLL_TOP_EVENT ||
+      eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT
+    ) {
+      ignoreSingleClickUntil = now + GESTURE_CLICK_GUARD_MS
+    }
+
+    if (eventType === OsEventTypeList.CLICK_EVENT && now < ignoreSingleClickUntil) {
       return
     }
 

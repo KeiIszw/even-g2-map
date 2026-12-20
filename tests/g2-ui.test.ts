@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateEvenHubPageContainer } from '@evenrealities/even_hub_sdk'
+import { OsEventTypeList, validateEvenHubPageContainer } from '@evenrealities/even_hub_sdk'
 import {
   buildMapPagePayload,
   buildModeSelectPagePayload,
@@ -16,6 +16,7 @@ import {
   formatRouteOptionLabel,
   G2_MENU_ID,
   MODE_SELECT_ORDER,
+  resolveGestureEventType,
 } from '../src/g2-ui.ts'
 import type { RoutePlan } from '../src/types.ts'
 
@@ -223,4 +224,20 @@ test('talk page in confirming mode puts 送信する / 破棄する first and pa
   // 通常時は確認項目を出さない
   const normal = buildTalkPagePayload(texts)
   assert.equal(normal.menuObject.menuItems?.some((m) => m.itemName === '送信する'), false)
+})
+
+test('resolveGestureEventType treats omitted eventType on text/sys/list envelope as CLICK_EVENT', () => {
+  assert.equal(
+    resolveGestureEventType({ textEvent: { containerID: 11, containerName: 'talk-body' } as never }),
+    OsEventTypeList.CLICK_EVENT,
+  )
+  assert.equal(
+    resolveGestureEventType({ sysEvent: {} as never }),
+    OsEventTypeList.CLICK_EVENT,
+  )
+  assert.equal(
+    resolveGestureEventType({ sysEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } as never }),
+    OsEventTypeList.DOUBLE_CLICK_EVENT,
+  )
+  assert.equal(resolveGestureEventType({}), undefined)
 })
