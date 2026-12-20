@@ -36,6 +36,7 @@ import {
 import {
   G2_MENU_ID,
   G2DisplayController,
+  GESTURE_ICONS,
   MAX_ROUTE_LIST_ITEMS,
   MODE_SELECT_ORDER,
   type MapHudTexts,
@@ -291,9 +292,9 @@ async function bootstrap(): Promise<void> {
       return ['音声を文字起こししています…']
     }
     if (voiceState === 'confirming') {
-      // G2 の本文領域（576×204）に収めるため、長い認識結果は表示だけ切り詰める（送信は全文）
+      // G2 の本文領域（576×196）に収めるため、長い認識結果は表示だけ切り詰める（送信は全文）
       return [
-        `認識結果の確認:\n「${truncate(pendingTranscript, CONFIRM_DISPLAY_MAX_CHARS)}」\n\nタップ: 送信 / ダブルタップ: 破棄`,
+        `認識結果の確認:\n「${truncate(pendingTranscript, CONFIRM_DISPLAY_MAX_CHARS)}」\n\n${GESTURE_ICONS.tap} 送信  ${GESTURE_ICONS.doubleTap} 破棄`,
       ]
     }
     if (voiceState === 'thinking') {
@@ -302,7 +303,7 @@ async function bootstrap(): Promise<void> {
     if (chatHistory.length === 0) {
       return [
         `トークウィンドウ (${backendLabel(config.activeBackend)})\n\n` +
-          '長押しして話しかけてください。\n' +
+          `${GESTURE_ICONS.hold} で話しかけてください。\n` +
           '例:「東京駅まで車で行きたい」\n' +
           '例:「近くのカフェを教えて」',
       ]
@@ -325,11 +326,11 @@ async function bootstrap(): Promise<void> {
       return {
         header: `${clockLabel()} 確認 [${engine}]`,
         body: pages[0] ?? '',
-        footer: 'タップ:送信  2回:破棄  長押し:録り直し',
+        footer: `${GESTURE_ICONS.tap} 送信  ${GESTURE_ICONS.doubleTap} 破棄  ${GESTURE_ICONS.hold} 録り直し`,
       }
     }
     const header = `${clockLabel()} TALK [${backendLabel(config.activeBackend)}] ${travelModeLabel(config.travelMode)}${pageMeta}`
-    const footer = '長押し:音声  上下:ページ  ダブルタップ:地図へ'
+    const footer = `${GESTURE_ICONS.hold} 音声  ${GESTURE_ICONS.scroll} ページ  ${GESTURE_ICONS.doubleTap} 地図`
     return {
       header,
       body: pages[talkPageIndex] ?? '',
@@ -757,7 +758,11 @@ async function bootstrap(): Promise<void> {
     }
     pendingTranscript = text
     voiceState = 'confirming'
-    setStatus('ok', '認識結果を確認してください', 'タップ:送信 / ダブルタップ:破棄（スマホは下のカードで操作）')
+    setStatus(
+      'ok',
+      '認識結果を確認してください',
+      `${GESTURE_ICONS.tap} 送信 / ${GESTURE_ICONS.doubleTap} 破棄 / ${GESTURE_ICONS.hold} 録り直し`,
+    )
     await showTalkOnG2()
     ui?.setActiveTab('talk')
     await refreshAllViews()

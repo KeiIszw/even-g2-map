@@ -60,21 +60,36 @@ test('map page is 4 containers (mini map + 3 texts) and passes Even Hub SDK vali
   assert.equal(byName.get('nav-turn')?.isEventCapture, 1)
 })
 
-test('map page keeps the center forward-view band free of any container', () => {
+test('map page keeps the center forward-view band free and footer tall enough for 2 lines without overlap', () => {
   const payload = mapPayload()
-  const rects = [
-    ...payload.imageObject.map((c) => ({ x: c.xPosition ?? 0, y: c.yPosition ?? 0, w: c.width ?? 0, h: c.height ?? 0 })),
-    ...payload.textObject.map((c) => ({ x: c.xPosition ?? 0, y: c.yPosition ?? 0, w: c.width ?? 0, h: c.height ?? 0 })),
-  ]
-  // 中央の縦帯 x:260..408 は全高で空ける
-  const centerBand = { x: 260, y: 0, w: 148, h: 288 }
-  // 左半分の中段 y:100..236 も空ける（運転席側の視界）
-  const leftMiddle = { x: 0, y: 100, w: 260, h: 136 }
+  const mapRect = {
+    x: payload.imageObject[0].xPosition ?? 0,
+    y: payload.imageObject[0].yPosition ?? 0,
+    w: payload.imageObject[0].width ?? 0,
+    h: payload.imageObject[0].height ?? 0,
+  }
+  const textRects = payload.textObject.map((c) => ({
+    name: c.containerName,
+    x: c.xPosition ?? 0,
+    y: c.yPosition ?? 0,
+    w: c.width ?? 0,
+    h: c.height ?? 0,
+  }))
+  const rects = [{ name: 'map-mini', ...mapRect }, ...textRects]
+
+  // 前方視界の中央上〜中段 x:260..408, y:0..204 と左中段 x:0..260, y:100..204 を空ける
+  const centerUpperBand = { x: 260, y: 0, w: 148, h: 204 }
+  const leftMiddle = { x: 0, y: 100, w: 260, h: 104 }
   for (const rect of rects) {
-    assert.equal(overlaps(rect, centerBand), false, `center band overlap: ${JSON.stringify(rect)}`)
+    assert.equal(overlaps(rect, centerUpperBand), false, `center band overlap: ${JSON.stringify(rect)}`)
     assert.equal(overlaps(rect, leftMiddle), false, `left middle overlap: ${JSON.stringify(rect)}`)
     assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= 576 && rect.y + rect.h <= 288)
   }
+
+  // 下部フッタは G2 フォント 2 行が見切れない高さがあり、右下マップと重ならないこと
+  const footer = textRects.find((r) => r.name === 'nav-footer')
+  assert.ok(footer && footer.h >= 72, `footer too short: ${JSON.stringify(footer)}`)
+  assert.equal(overlaps(footer, mapRect), false, 'footer overlaps map-mini')
 })
 
 test('talk page container passes Even Hub SDK validation', () => {

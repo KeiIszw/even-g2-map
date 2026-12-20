@@ -86,14 +86,27 @@ const MAP_CONTAINER = {
 } as const
 
 /**
- * マップ画面の各領域（576×288 座標系）。運転視界のため中央 x:260..408 は空ける。
+ * 他の Even G2 アプリ（Google Tasks for G2 等）と共通の操作ジェスチャーアイコン。
+ * 塗りつぶし ● は G2 上で眩しいため輪郭の ○ を使う。
+ */
+export const GESTURE_ICONS = {
+  scroll: '↕',
+  tap: '○',
+  doubleTap: '◎',
+  hold: '○━',
+} as const
+
+/**
+ * マップ画面の各領域（576×288 座標系）。運転視界の中央上〜中段（y:0..204）を空ける。
  * 右下マップは純正 Navigate を参考に旧 288×288 の 1/4 以下へ縮小した。
+ * 左下フッタは G2 フォント 2 行（残距離・ETA + 目的地名）が見切れない高さ 78px・幅 388px を確保し、
+ * 右下マップ（x:408〜）と重ならない位置に収める。
  */
 export const MAP_HUD_LAYOUT = {
   map: { x: 408, y: 156, width: 160, height: 124 },
   turn: { x: 8, y: 8, width: 252, height: 92 },
   status: { x: 416, y: 8, width: 152, height: 32 },
-  footer: { x: 8, y: 236, width: 252, height: 46 },
+  footer: { x: 8, y: 204, width: 388, height: 78 },
 } as const
 
 /** トーク画面テキスト 3 枠の内容。 */
@@ -493,7 +506,7 @@ export function buildTalkPagePayload(texts: TalkHudTexts, isConfirming = false) 
         xPosition: 0,
         yPosition: 40,
         width: 576,
-        height: 204,
+        height: 196,
         paddingLength: 4,
         containerID: 11,
         containerName: 'talk-body',
@@ -504,9 +517,9 @@ export function buildTalkPagePayload(texts: TalkHudTexts, isConfirming = false) 
       }),
       new TextContainerProperty({
         xPosition: 0,
-        yPosition: 246,
+        yPosition: 240,
         width: 576,
-        height: 42,
+        height: 46,
         paddingLength: 4,
         containerID: 12,
         containerName: 'talk-footer',

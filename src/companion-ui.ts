@@ -230,7 +230,7 @@ export function mountCompanionUi(
           <div class="row-wrap" style="margin-top:8px;">
             <button type="button" id="btn-voice-rec" class="primary">音声録音を開始</button>
           </div>
-          <p class="hint">G2 実機では長押しで録音→離すと文字起こしし、認識結果を確認して「送信」か「破棄」を選べます（タップ:送信 / ダブルタップ:破棄）。</p>
+          <p class="hint">G2 実機操作: ↕ スクロール ／ ○ タップ（送信） ／ ◎ ダブルタップ（破棄・戻る） ／ ○━ 長押し（音声）</p>
         </div>
       </section>
 
