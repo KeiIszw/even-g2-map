@@ -36,10 +36,13 @@ import {
 import {
   G2_MENU_ID,
   G2DisplayController,
+  formatPlaceOptionLabel,
   GESTURE_ICONS,
+  MAX_PLACE_LIST_ITEMS,
   MAX_ROUTE_LIST_ITEMS,
   MODE_SELECT_ORDER,
   resolveGestureEventType,
+  resolveListSelectionIndex,
   type MapHudTexts,
   type TalkHudTexts,
 } from './g2-ui.ts'
@@ -82,6 +85,7 @@ import type {
   RoutePlan,
   TravelMode,
 } from './types.ts'
+import { installKeyboardViewportReset } from './viewport.ts'
 import { concatPcmChunks } from './wav.ts'
 
 /** GPS 未取得時の既定プレビュー座標（東京駅）。 */
@@ -140,6 +144,7 @@ function waitForLaunchSource(bridge: EvenAppBridge, timeoutMs = 600): Promise<st
 async function bootstrap(): Promise<void> {
   const root = document.getElementById('app')
   if (!root) throw new Error('#app element not found')
+  installKeyboardViewportReset()
 
   // 1. Even Bridge 接続と設定復元
   const bridge = await tryConnectEvenBridge()
@@ -163,6 +168,10 @@ async function bootstrap(): Promise<void> {
   let route: RoutePlan | null = null
   let progress: NavProgress | null = null
   let candidates: PlaceResult[] = []
+  /** 検索時に指定された移動手段（例:「車で〇〇」）。結果を選んだ時のルート検索で使う。 */
+  let candidateTravelMode: TravelMode | undefined
+  /** G2 に検索結果一覧を出した時刻(ms)。直前のタップで先頭項目が誤って選ばれるのを防ぐ。 */
+  let placeSelectShownAt = 0
   let chatHistory: ChatMessage[] = []
   let talkPageIndex = 0
   let voiceState: 'idle' | 'recording' | 'transcribing' | 'confirming' | 'thinking' = 'idle'
@@ -280,7 +289,7 @@ async function bootstrap(): Promise<void> {
 
     const remDist = formatDistance(progress?.remainingDistanceMeters ?? route.distanceMeters)
     const remSec = progress?.remainingDurationSeconds ?? route.durationSeconds
-    const footer = `残${remDist} ${formatDuration(remSec)} ${formatEta(remSec)}着\n${truncate(route.destination.name, 16)}`
+    const footer = `残${remDist} ${formatDuration(remSec)} ${formatEta(remSec)}着`
 
     return { status, turn: turnLines.join('\n'), footer }
   }
@@ -514,6 +523,25 @@ async function bootstrap(): Promise<void> {
     await refreshAllViews()
   }
 
+  /**
+   * 検索結果をスマホと G2 の両方に一覧表示し、ユーザーの選択を待つ。
+   *
+   * @param found 1 件以上の検索結果
+   * @param mode 選択後のルート検索で使う移動手段。省略時は現在の設定
+   */
+  const presentCandidates = async (found: PlaceResult[], mode?: TravelMode) => {
+    candidates = found
+    candidateTravelMode = mode
+    setStatus('ok', `検索結果 ${found.length}件`, '検索結果から目的地を選んでください。')
+    ui?.setActiveTab('nav')
+    const origin = hasRealGpsFix ? fix : null
+    await display.showPlaceSelectScreen(
+      found.map((place, index) => formatPlaceOptionLabel(place, index, origin)),
+    )
+    placeSelectShownAt = Date.now()
+    await refreshAllViews()
+  }
+
   const handleSearchPlaces = async (query: string) => {
     setStatus('busy', '場所を検索中…')
     await refreshAllViews()
@@ -525,13 +553,7 @@ async function bootstrap(): Promise<void> {
         await refreshAllViews()
         return
       }
-      if (found.length === 1) {
-        await startRouteTo(found[0])
-        return
-      }
-      candidates = found
-      setStatus('ok', `${found.length}件の候補`, '候補をタップして案内を開始してください。')
-      await refreshAllViews()
+      await presentCandidates(found)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setStatus('err', '検索エラー', message)
@@ -572,8 +594,7 @@ async function bootstrap(): Promise<void> {
           await refreshAllViews()
           return
         }
-        await startRouteTo(found[0], nextMode)
-        ui?.setActiveTab('nav')
+        await presentCandidates(found, nextMode)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         setStatus('err', '目的地検索失敗', message)
@@ -583,6 +604,8 @@ async function bootstrap(): Promise<void> {
   }
 
   const handleChangeTravelMode = async (mode: TravelMode) => {
+    // 検索後に手動で選んだ移動手段を、検索時の指定より優先する
+    candidateTravelMode = undefined
     config = { ...config, travelMode: mode }
     await saveConfig(config, bridge)
     ui?.syncSettingsForm(config)
@@ -622,7 +645,9 @@ async function bootstrap(): Promise<void> {
     progress = null
     candidates = []
     setStatus('ok', '案内終了')
-    void refreshRouteSelectScreenIfShown().then(() => refreshAllViews())
+    // 検索結果を消したので、G2 に一覧が残っていれば地図へ戻す
+    if (display.getScreenMode() === 'place-select') void returnToMapScreen()
+    else void refreshRouteSelectScreenIfShown().then(() => refreshAllViews())
   }
 
   // ---- ルート走行シミュレーション（GPS なし環境での動作確認用） ----------------
@@ -688,7 +713,7 @@ async function bootstrap(): Promise<void> {
     if (intent.action === 'change_mode' && intent.mode) {
       return `移動手段を${travelModeLabel(intent.mode)}に変更します。`
     }
-    return `「${intent.destination ?? ''}」を検索して案内します。`
+    return `「${intent.destination ?? ''}」を検索します。`
   }
 
   const handleSendTalkText = async (text: string) => {
@@ -944,7 +969,7 @@ async function bootstrap(): Promise<void> {
   // ---- Companion UI 初期化 --------------------------------------------------
   ui = mountCompanionUi(root, config, {
     onSearchPlaces: handleSearchPlaces,
-    onSelectDestination: (place) => startRouteTo(place),
+    onSelectDestination: (place) => startRouteTo(place, candidateTravelMode),
     onPickDestinationOnMap: handlePickDestinationOnMap,
     onChangeTravelMode: handleChangeTravelMode,
     onChangeMapProvider: handleChangeMapProvider,
@@ -1051,6 +1076,12 @@ async function bootstrap(): Promise<void> {
         return
       }
 
+      // 場所の検索結果一覧
+      if (display.getScreenMode() === 'place-select') {
+        void handlePlaceSelectEvent(event)
+        return
+      }
+
       const eventType = resolveGestureEventType(event)
       if (eventType === undefined) return
       void handleGestureEvent(eventType)
@@ -1074,7 +1105,7 @@ async function bootstrap(): Promise<void> {
 
   /**
    * 移動方法選択画面でのイベント処理。
-   * リストの選択確定（CLICK_EVENT、または eventType 省略かつ index あり）だけを採用し、
+   * リストの選択確定（resolveListSelectionIndex）だけを採用し、
    * SCROLL_TOP/BOTTOM はリスト内カーソル移動なので無視する。ダブルタップは変更せず戻る。
    */
   const handleModeSelectEvent = async (event: EvenHubEvent) => {
@@ -1084,20 +1115,16 @@ async function bootstrap(): Promise<void> {
       await returnFromModeSelect()
       return
     }
-    const list = event.listEvent
-    if (!list) return
-    const isConfirm =
-      eventType === OsEventTypeList.CLICK_EVENT ||
-      (eventType === undefined && list.currentSelectItemIndex !== undefined)
-    if (!isConfirm) return
-    const selected = MODE_SELECT_ORDER[list.currentSelectItemIndex ?? 0]
+    const index = resolveListSelectionIndex(event)
+    if (index === undefined) return
+    const selected = MODE_SELECT_ORDER[index]
     if (!selected) return
     await returnFromModeSelect()
     await handleChangeTravelMode(selected)
   }
 
-  /** ルート一覧画面を閉じて地図画面へ戻る。 */
-  const returnFromRouteSelect = async () => {
+  /** 一覧画面（ルート候補・検索結果）を閉じて地図画面へ戻る。 */
+  const returnToMapScreen = async () => {
     await display.showMapScreen(buildMapHudTexts())
     ui?.setActiveTab('nav')
     await refreshAllViews()
@@ -1111,20 +1138,33 @@ async function bootstrap(): Promise<void> {
     const eventType =
       event.listEvent?.eventType ?? event.sysEvent?.eventType ?? event.textEvent?.eventType
     if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-      await returnFromRouteSelect()
+      await returnToMapScreen()
       return
     }
-    const list = event.listEvent
-    if (!list) return
-    const isConfirm =
-      eventType === OsEventTypeList.CLICK_EVENT ||
-      (eventType === undefined && list.currentSelectItemIndex !== undefined)
-    if (!isConfirm) return
-    const index = list.currentSelectItemIndex ?? 0
+    const index = resolveListSelectionIndex(event)
+    if (index === undefined) return
     // 0 件時の案内行（目的地を設定してください）や表示上限外は選択扱いにしない
     if (index >= Math.min(routeCandidates.length, MAX_ROUTE_LIST_ITEMS)) return
-    await returnFromRouteSelect()
+    await returnToMapScreen()
     selectRouteIndex(index)
+  }
+
+  /**
+   * 検索結果一覧でのイベント処理。タップした場所への案内を始め、ダブルタップは
+   * 何も選ばず地図へ戻る（検索結果はスマホ側に残る）。
+   */
+  const handlePlaceSelectEvent = async (event: EvenHubEvent) => {
+    if (resolveGestureEventType(event) === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      await returnToMapScreen()
+      return
+    }
+    const index = resolveListSelectionIndex(event)
+    if (index === undefined || Date.now() - placeSelectShownAt < GESTURE_CLICK_GUARD_MS) return
+    const place = index < MAX_PLACE_LIST_ITEMS ? candidates[index] : undefined
+    if (!place) return
+    // ルート検索の進行や失敗が見えるよう、先に地図画面へ戻す
+    await returnToMapScreen()
+    await startRouteTo(place, candidateTravelMode)
   }
 
   const handleMenuClick = async (itemID?: number) => {
@@ -1139,7 +1179,8 @@ async function bootstrap(): Promise<void> {
         await display.showRouteSelectScreen(routeCandidates, selectedRouteIndex, currentRouteOptions())
         break
       case G2_MENU_ID.BACK_FROM_ROUTE:
-        await returnFromRouteSelect()
+      case G2_MENU_ID.BACK_FROM_PLACE:
+        await returnToMapScreen()
         break
       case G2_MENU_ID.TOGGLE_HIGHWAY:
         await toggleRoadOption('avoidHighways')

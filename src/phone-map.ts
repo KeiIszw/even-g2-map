@@ -54,6 +54,8 @@ export class PhoneMapController {
   private readonly container: HTMLElement
   private readonly meMarker: L.CircleMarker
   private routeLine: L.Polyline | null = null
+  /** ルート線の下に敷く太い縁取り。道路の色と混ざらないようにする。 */
+  private routeCasing: L.Polyline | null = null
   private destMarker: L.Marker | null = null
   private pressMarker: L.Marker | null = null
   private pressMarkerTimer: number | null = null
@@ -128,6 +130,8 @@ export class PhoneMapController {
     if (route === null) {
       this.routeLine?.remove()
       this.routeLine = null
+      this.routeCasing?.remove()
+      this.routeCasing = null
       this.destMarker?.remove()
       this.destMarker = null
       this.fittedRoute = null
@@ -138,8 +142,10 @@ export class PhoneMapController {
     this.fittedRoute = route
 
     this.routeLine?.remove()
+    this.routeCasing?.remove()
     const points = route.polyline.map((p): L.LatLngTuple => [p.lat, p.lng])
-    this.routeLine = L.polyline(points, { color: '#1a73e8', weight: 5, opacity: 0.85 }).addTo(this.map)
+    this.routeCasing = L.polyline(points, { color: '#0b2f6b', weight: 10, opacity: 1 }).addTo(this.map)
+    this.routeLine = L.polyline(points, { color: '#2f8bff', weight: 6, opacity: 1 }).addTo(this.map)
 
     this.destMarker?.remove()
     this.destMarker = L.marker([route.destination.location.lat, route.destination.location.lng], {

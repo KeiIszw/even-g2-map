@@ -16,8 +16,15 @@
   box-sizing: border-box;
 }
 
+/*
+ * ページ全体は画面に固定し、縦スクロールは .app-shell の中だけで行う。
+ * iOS の WebView がキーボードを閉じた後にページをずらしたままにしても、
+ * 正しい位置が常に 0 なので確実に戻せる（src/viewport.ts）。
+ */
 html,
 body {
+  height: 100%;
+  overflow: hidden;
   margin: 0;
   padding: 0;
   background: var(--bg);
@@ -27,7 +34,20 @@ body {
   line-height: 1.45;
 }
 
+body {
+  position: fixed;
+  inset: 0;
+}
+
+#app {
+  height: 100%;
+}
+
 .app-shell {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   max-width: 640px;
   margin: 0 auto;
   padding: 12px 12px 28px;
@@ -211,7 +231,8 @@ textarea {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 13px;
+  /* 16px 未満だと iOS が入力時に画面を自動拡大し、閉じた後も位置がずれる */
+  font-size: 16px;
 }
 
 button {
@@ -222,6 +243,7 @@ button {
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -262,6 +284,7 @@ button:disabled {
 }
 
 .candidate-item {
+  white-space: normal;
   text-align: left;
   width: 100%;
   padding: 8px 10px;

@@ -11,14 +11,18 @@ import { OsEventTypeList, validateEvenHubPageContainer } from '@evenrealities/ev
 import {
   buildMapPagePayload,
   buildModeSelectPagePayload,
+  buildPlaceSelectPagePayload,
   buildRouteSelectPagePayload,
   buildTalkPagePayload,
+  formatPlaceOptionLabel,
   formatRouteOptionLabel,
   G2_MENU_ID,
   MODE_SELECT_ORDER,
   resolveGestureEventType,
+  resolveListSelectionIndex,
 } from '../src/g2-ui.ts'
-import type { RoutePlan } from '../src/types.ts'
+import { opensSoftwareKeyboard } from '../src/viewport.ts'
+import type { PlaceResult, RoutePlan } from '../src/types.ts'
 
 /** 2 つの矩形が 1px 以上重なるか。 */
 function overlaps(
@@ -32,7 +36,7 @@ function mapPayload() {
   return buildMapPagePayload({
     status: '12:00 車 OSM',
     turn: '→ 120m\n丸の内仲通り',
-    footer: '残1.2km 15分 12:55着\n東京駅',
+    footer: '残1.2km 15分 12:55着',
   })
 }
 
@@ -61,7 +65,7 @@ test('map page is 4 containers (mini map + 3 texts) and passes Even Hub SDK vali
   assert.equal(byName.get('nav-turn')?.isEventCapture, 1)
 })
 
-test('map page keeps the center forward-view band free and footer tall enough for 2 lines without overlap', () => {
+test('map page keeps the center forward-view band free and footer tall enough for 1 line without overlap', () => {
   const payload = mapPayload()
   const mapRect = {
     x: payload.imageObject[0].xPosition ?? 0,
@@ -87,9 +91,9 @@ test('map page keeps the center forward-view band free and footer tall enough fo
     assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= 576 && rect.y + rect.h <= 288)
   }
 
-  // 下部フッタは G2 フォント 2 行が見切れない高さがあり、右下マップと重ならないこと
+  // 下部フッタは G2 フォント 1 行が見切れない高さがあり、右下マップと重ならないこと
   const footer = textRects.find((r) => r.name === 'nav-footer')
-  assert.ok(footer && footer.h >= 72, `footer too short: ${JSON.stringify(footer)}`)
+  assert.ok(footer && footer.h >= 46, `footer too short: ${JSON.stringify(footer)}`)
   assert.equal(overlaps(footer, mapRect), false, 'footer overlaps map-mini')
 })
 
@@ -240,4 +244,48 @@ test('resolveGestureEventType treats omitted eventType on text/sys/list envelope
     OsEventTypeList.DOUBLE_CLICK_EVENT,
   )
   assert.equal(resolveGestureEventType({}), undefined)
+})
+
+const samplePlace: PlaceResult = {
+  name: '東京駅',
+  address: '千代田区丸の内1丁目',
+  location: { lat: 35.681236, lng: 139.767125 },
+  provider: 'google',
+}
+
+test('place select page passes SDK validation for 1 result and caps long lists', () => {
+  const label = formatPlaceOptionLabel(samplePlace, 0, null)
+  assert.equal(label, '1: 東京駅 千代田区丸の内1丁目')
+  assert.match(formatPlaceOptionLabel(samplePlace, 1, { lat: 35.69, lng: 139.767125 }), /^2: 東京駅 \d+m /)
+
+  const single = buildPlaceSelectPagePayload([label])
+  assert.deepEqual(validateEvenHubPageContainer(single), { valid: true })
+  assert.deepEqual(single.listObject[0].itemContainer?.itemName, [label])
+
+  const longName = { ...samplePlace, name: 'あ'.repeat(80) }
+  const many = buildPlaceSelectPagePayload(
+    Array.from({ length: 8 }, (_, i) => formatPlaceOptionLabel(longName, i, null)),
+  )
+  assert.deepEqual(validateEvenHubPageContainer(many), { valid: true })
+  assert.equal(many.listObject[0].itemContainer?.itemCount, 5)
+})
+
+test('resolveListSelectionIndex accepts omitted proto3 defaults and ignores scrolling', () => {
+  assert.equal(resolveListSelectionIndex({ listEvent: {} as never }), 0)
+  assert.equal(resolveListSelectionIndex({ listEvent: { currentSelectItemIndex: 2 } as never }), 2)
+  assert.equal(
+    resolveListSelectionIndex({
+      listEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, currentSelectItemIndex: 1 } as never,
+    }),
+    undefined,
+  )
+  assert.equal(resolveListSelectionIndex({}), undefined)
+})
+
+test('opensSoftwareKeyboard distinguishes text fields from other controls', () => {
+  assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'text' }), true)
+  assert.equal(opensSoftwareKeyboard({ tagName: 'TEXTAREA' }), true)
+  assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'checkbox' }), false)
+  assert.equal(opensSoftwareKeyboard({ tagName: 'BUTTON', type: 'submit' }), false)
+  assert.equal(opensSoftwareKeyboard(null), false)
 })

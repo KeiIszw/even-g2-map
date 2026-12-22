@@ -30,7 +30,7 @@ export type MapOrientation = 'heading-up' | 'north-up'
  * G2 側の表示画面モード。
  * `mode-select` は移動方法の選択リスト、`route-select` は候補ルートの文字一覧画面。
  */
-export type ScreenMode = 'map' | 'talk' | 'mode-select' | 'route-select'
+export type ScreenMode = 'map' | 'talk' | 'mode-select' | 'route-select' | 'place-select'
 
 /** 車ルートの道路種別オプション（高速道路・有料道路を避けるか）。 */
 export interface RouteOptions {

@@ -19,6 +19,7 @@
  */
 import { backendLabel, isBackendConfigured } from './config.ts'
 import type { CompassState } from './compass.ts'
+import { distanceMeters, formatDistance } from './geo.ts'
 import { formatRouteOptionLabel, MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
 import { PhoneMapController } from './phone-map.ts'
@@ -39,6 +40,9 @@ import type {
 import { APP_BUILD_LABEL } from './version.ts'
 
 export type CompanionTab = 'nav' | 'talk' | 'settings'
+
+/** 検索結果を表示してからスクロールするまでの待ち時間（ミリ秒）。キーボードが閉じる時間に合わせる。 */
+const CANDIDATE_SCROLL_DELAY_MS = 400
 
 /** Companion UI からアプリコントローラへ渡す操作ハンドラ群。 */
 export interface CompanionHandlers {
@@ -404,6 +408,8 @@ export function mountCompanionUi(
   /** 確認カードの textarea へ最後に反映した認識結果（編集中の入力を上書きしない判定に使う）。 */
   let lastSyncedPendingTranscript = ''
   const saveFeedbackEl = q<HTMLSpanElement>('#settings-save-feedback')
+  /** 一覧へ描画済みの検索結果（同じ結果なら DOM を作り直さない判定に使う）。 */
+  let renderedCandidates: PlaceResult[] | null = null
   /** 直近の電子コンパス状態（徒歩ボタン押下時に許可要求するか判断する）。 */
   let latestCompassState: CompassState = 'idle'
 
@@ -464,7 +470,10 @@ export function mountCompanionUi(
   searchForm.addEventListener('submit', (e) => {
     e.preventDefault()
     const query = searchInput.value.trim()
-    if (query) void handlers.onSearchPlaces(query)
+    if (!query) return
+    // キーボードを閉じ、下に出る検索結果が隠れないようにする
+    searchInput.blur()
+    void handlers.onSearchPlaces(query)
   })
 
   root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
@@ -668,6 +677,45 @@ export function mountCompanionUi(
 
   syncSettingsForm(initialConfig)
 
+  /**
+   * 検索結果の一覧を描画し、見える位置までスクロールする。
+   *
+   * @param places 検索結果（空なら一覧を消す）
+   * @param origin 距離表示の起点となる現在地。GPS 未取得なら null
+   */
+  const renderCandidateList = (places: readonly PlaceResult[], origin: LatLng | null) => {
+    candidateList.innerHTML = ''
+    if (places.length === 0) return
+
+    const heading = document.createElement('div')
+    heading.className = 'card-title'
+    heading.textContent = `検索結果 ${places.length}件（タップで案内開始）`
+    candidateList.appendChild(heading)
+
+    for (const place of places) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'candidate-item'
+      const title = document.createElement('span')
+      title.textContent = place.name
+      const sub = document.createElement('span')
+      sub.className = 'candidate-sub'
+      const where =
+        place.address || `${place.location.lat.toFixed(4)}, ${place.location.lng.toFixed(4)}`
+      const distance = origin ? `${formatDistance(distanceMeters(origin, place.location))}・` : ''
+      sub.textContent = `${distance}${where}`
+      btn.append(title, sub)
+      btn.addEventListener('click', () => void handlers.onSelectDestination(place))
+      candidateList.appendChild(btn)
+    }
+
+    // キーボードが閉じて表示領域が戻ってから動かす（閉じる途中だと位置の計算がずれる）
+    window.setTimeout(
+      () => candidateList.scrollIntoView?.({ block: 'center', behavior: 'smooth' }),
+      CANDIDATE_SCROLL_DELAY_MS,
+    )
+  }
+
   // ---- 状態反映 -------------------------------------------------------------
   const syncState = (state: CompanionViewState) => {
     latestConfig = state.config
@@ -744,20 +792,11 @@ export function mountCompanionUi(
       routeNotice.style.display = 'none'
     }
 
-    // 検索候補リスト
-    candidateList.innerHTML = ''
-    for (const place of state.candidates) {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'candidate-item'
-      const title = document.createElement('span')
-      title.textContent = place.name
-      const sub = document.createElement('span')
-      sub.className = 'candidate-sub'
-      sub.textContent = place.address || `${place.location.lat.toFixed(4)}, ${place.location.lng.toFixed(4)}`
-      btn.append(title, sub)
-      btn.addEventListener('click', () => void handlers.onSelectDestination(place))
-      candidateList.appendChild(btn)
+    // 検索結果リスト。位置更新のたびに作り直すと、タップ中のボタンが消えて選べないことがあるため、
+    // 結果が変わった時だけ作り直す
+    if (state.candidates !== renderedCandidates) {
+      renderedCandidates = state.candidates
+      renderCandidateList(state.candidates, state.hasRealGpsFix ? state.fix : null)
     }
 
     // トーク画面

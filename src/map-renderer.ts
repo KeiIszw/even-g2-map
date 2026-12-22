@@ -43,6 +43,17 @@ const CORNER_MARK_COLOR = '#555555'
 /** Google Static Maps の取得サイズ(px)。160×124 を回転しても覆える最小限に抑えた。 */
 const GOOGLE_STATIC_TILE_SIZE = 260
 
+/**
+ * 案内中に道路網の輝度へ掛ける倍率。G2 は単色で色分けができないため、
+ * 明るさの差でルートを道路から区別する（幹線 136→約 54、細街路 85→約 34）。
+ */
+const ROAD_DIM_FACTOR_WITH_ROUTE = 0.4
+
+/** ルート線の太さ(px)。拡大時の幹線道路の中でも線として見える幅にする。 */
+const ROUTE_LINE_WIDTH = 5
+/** ルート線の黒縁込みの太さ(px)。両側 3px の黒で隣の道路と切り離す。 */
+const ROUTE_CASING_WIDTH = 11
+
 /** タイルキャッシュの最大保持枚数（メモリ肥大防止）。 */
 const MAX_CACHED_TILES = 64
 
@@ -139,7 +150,8 @@ export class G2MapRenderer {
 
     // 3. 背景を完全黒（透過）へ落とし、道路網だけを G2 向けの中間輝度へ抽出する
     if (tileKind !== 'none') {
-      enhanceRoadsForG2(ctx, MAP_CANVAS_WIDTH, MAP_CANVAS_HEIGHT, tileKind)
+      const roadBrightness = route ? ROAD_DIM_FACTOR_WITH_ROUTE : 1
+      enhanceRoadsForG2(ctx, MAP_CANVAS_WIDTH, MAP_CANVAS_HEIGHT, tileKind, roadBrightness)
     }
 
     // 4. ルートポリライン・次ターン強調・目的地ピンを高輝度で重畳描画
@@ -276,12 +288,12 @@ export class G2MapRenderer {
       ctx.lineJoin = 'round'
 
       ctx.strokeStyle = '#000000'
-      ctx.lineWidth = 5
+      ctx.lineWidth = ROUTE_CASING_WIDTH
       tracePolyline(ctx, projected)
       ctx.stroke()
 
       ctx.strokeStyle = '#ffffff'
-      ctx.lineWidth = 3
+      ctx.lineWidth = ROUTE_LINE_WIDTH
       tracePolyline(ctx, projected)
       ctx.stroke()
     }
@@ -293,8 +305,8 @@ export class G2MapRenderer {
         const pts = step.polyline.map(project)
         ctx.save()
         ctx.strokeStyle = '#000000'
-        ctx.lineWidth = 4
-        ctx.setLineDash([5, 5])
+        ctx.lineWidth = ROUTE_LINE_WIDTH + 1
+        ctx.setLineDash([5, 7])
         tracePolyline(ctx, pts)
         ctx.stroke()
         ctx.restore()
@@ -523,12 +535,15 @@ export class G2MapRenderer {
  * - `google-dark`: 黒背景＋灰道路の Google Static Maps スタイルから道路輝度のみを引き上げる。
  *
  * 上に重ねる白ルート線（255）とのコントラストを保つため、道路輝度は 85〜136 に抑える。
+ *
+ * @param brightness 道路輝度へ掛ける倍率（0〜1）。案内中は下げてルート線を目立たせる
  */
 function enhanceRoadsForG2(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   tileKind: 'osm-bright' | 'google-dark',
+  brightness: number,
 ): void {
   const imageData = ctx.getImageData(0, 0, width, height)
   const d = imageData.data
@@ -557,6 +572,7 @@ function enhanceRoadsForG2(
       }
     }
 
+    out = Math.round(out * brightness)
     d[i] = out
     d[i + 1] = out
     d[i + 2] = out

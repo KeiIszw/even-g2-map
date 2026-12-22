@@ -4,12 +4,12 @@
  * Even Hub SDK v0.0.16 を用いて以下の画面を切り替える:
  * 1. マップ画面（運転視界を空ける四隅 HUD。純正 Navigate を参考にコンパクト化）:
  *    - 右下 `160×124`: 1 枚の `ImageContainerProperty`（地図）
- *    - 左上 `252×92`: ターン案内 2〜3 行 / 右上 `152×32`: 極小ステータス / 左下 `252×46`: 残距離・ETA
+ *    - 左上 `252×92`: ターン案内 2〜3 行 / 右上 `152×32`: 極小ステータス / 左下 `388×46`: 残距離・ETA
  *    - 中央（x:260..408）は何も置かず、前方視界を確保する
  * 2. トークウィンドウ画面（AI 会話＆音声目的地設定）:
  *    - 全幅 `576×288`: 3 つの `TextContainerProperty`（ヘッダ / 会話本文 / 操作ヒント）
  *    - 音声認識直後は同じレイアウトで「送信 / 破棄」の確認表示（メニュー先頭に送信/破棄）
- * 3. 移動方法選択画面 / ルート候補（文字一覧）画面: 見出し + `ListContainerProperty`
+ * 3. 移動方法選択画面 / ルート候補（文字一覧）画面 / 場所の検索結果画面: 見出し + `ListContainerProperty`
  *
  * BLE 帯域保護のため、画像送信は必ず直列 `await` し、フレームハッシュが前回と一致する
  * スライスは再送をスキップする。
@@ -32,7 +32,8 @@ import {
   type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk'
 import type { RenderedMapFrame } from './map-renderer.ts'
-import type { RouteOptions, RoutePlan, ScreenMode, TravelMode } from './types.ts'
+import { distanceMeters, formatDistance } from './geo.ts'
+import type { LatLng, PlaceResult, RouteOptions, RoutePlan, ScreenMode, TravelMode } from './types.ts'
 
 /** G2 コンテキストメニューの項目 ID（非ゼロ・ページ内一意の規約に従う）。 */
 export const G2_MENU_ID = {
@@ -55,10 +56,14 @@ export const G2_MENU_ID = {
   CONFIRM_SEND: 19,
   /** 文字起こし確認中: 認識結果を破棄する。 */
   DISCARD_TRANSCRIPT: 20,
+  BACK_FROM_PLACE: 21,
 } as const
 
 /** ルート候補一覧に出す最大件数（G2 の 216px 高リストに無理なく収まる行数）。 */
 export const MAX_ROUTE_LIST_ITEMS = 5
+
+/** 場所の検索結果一覧に出す最大件数（ルート一覧と同じリスト寸法のため同数）。 */
+export const MAX_PLACE_LIST_ITEMS = 5
 
 /** リスト 1 行の最大文字数。G2 リスト幅 520px に日本語 1 行で収まる目安。 */
 const ROUTE_LABEL_MAX_CHARS = 40
@@ -119,16 +124,34 @@ export function resolveGestureEventType(
 }
 
 /**
+ * リスト画面のイベントから、選択を確定した項目の index を取り出す。
+ *
+ * タップ（`CLICK_EVENT` = 0）と先頭項目（index = 0）はどちらも proto3 の既定値なので、
+ * フィールドごと省略されて届くことがある。省略は「タップ」「先頭項目」として扱う。
+ *
+ * @returns 0 始まりの index。スクロールなど、選択の確定ではないイベントなら undefined
+ */
+export function resolveListSelectionIndex(
+  event: Pick<EvenHubEvent, 'listEvent'>,
+): number | undefined {
+  const list = event.listEvent
+  if (!list) return undefined
+  const eventType = OsEventTypeList.fromJson(list.eventType ?? OsEventTypeList.CLICK_EVENT)
+  if (eventType !== OsEventTypeList.CLICK_EVENT) return undefined
+  return list.currentSelectItemIndex ?? 0
+}
+
+/**
  * マップ画面の各領域（576×288 座標系）。運転視界の中央上〜中段（y:0..204）を空ける。
  * 右下マップは純正 Navigate を参考に旧 288×288 の 1/4 以下へ縮小した。
- * 左下フッタは G2 フォント 2 行（残距離・ETA + 目的地名）が見切れない高さ 78px・幅 388px を確保し、
- * 右下マップ（x:408〜）と重ならない位置に収める。
+ * 左下フッタは残距離・所要時間・到着時刻の 1 行だけで、右下マップ（x:408〜）と重ならない幅に収める。
+ * 高さ 46px はトーク画面の 1 行フッタと同じ。
  */
 export const MAP_HUD_LAYOUT = {
   map: { x: 408, y: 156, width: 160, height: 124 },
   turn: { x: 8, y: 8, width: 252, height: 92 },
   status: { x: 416, y: 8, width: 152, height: 32 },
-  footer: { x: 8, y: 204, width: 388, height: 78 },
+  footer: { x: 8, y: 236, width: 388, height: 46 },
 } as const
 
 /** トーク画面テキスト 3 枠の内容。 */
@@ -307,6 +330,33 @@ export class G2DisplayController {
       return
     }
     const payload = buildRouteSelectPagePayload(routes, selectedIndex, options)
+    if (!this.initialized) {
+      const result = await this.bridge.createStartUpPageContainer(
+        new CreateStartUpPageContainer(payload),
+      )
+      this.initialized = result === 0
+    } else {
+      await this.bridge.rebuildPageContainer(new RebuildPageContainer(payload))
+    }
+  }
+
+  /**
+   * 場所の検索結果一覧画面へ切り替える（`rebuildPageContainer`）。
+   * 地図画像の送信予約は破棄する（画面が変わると画像コンテナが無くなるため）。
+   *
+   * @param labels {@link formatPlaceOptionLabel} で作った行（1 件以上）
+   */
+  async showPlaceSelectScreen(labels: readonly string[]): Promise<void> {
+    this.queuedFrame = null
+    this.currentScreen = 'place-select'
+    this.lastTexts.clear()
+    this.lastMapHash = -1
+
+    if (!this.bridge) {
+      this.initialized = true
+      return
+    }
+    const payload = buildPlaceSelectPagePayload(labels)
     if (!this.initialized) {
       const result = await this.bridge.createStartUpPageContainer(
         new CreateStartUpPageContainer(payload),
@@ -715,6 +765,75 @@ export function buildRouteSelectPagePayload(
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_HIGHWAY, itemName: '高速 切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_TOLL, itemName: '有料 切替' }),
       ],
+    }),
+  }
+}
+
+/**
+ * 検索結果 1 件を G2 リストの 1 行にする。例: `1: 東京駅 1.2km 千代田区丸の内1丁目`
+ *
+ * @param place 検索結果
+ * @param index 0 始まりの順位（表示は 1 始まり）
+ * @param origin 現在地。GPS 未取得なら null を渡し、誤った距離を出さない
+ */
+export function formatPlaceOptionLabel(
+  place: PlaceResult,
+  index: number,
+  origin: LatLng | null,
+): string {
+  const distance = origin ? formatDistance(distanceMeters(origin, place.location)) : ''
+  return [`${index + 1}: ${place.name}`, distance, place.address]
+    .filter((part) => part.length > 0)
+    .join(' ')
+    .slice(0, ROUTE_LABEL_MAX_CHARS)
+}
+
+/**
+ * 場所の検索結果画面（見出しテキスト + 結果リスト）のコンテナ構成を返す。
+ * リストが唯一のイベント捕捉コンテナ（SDK 規約: 1 ページ 1 つ）。
+ *
+ * @param labels 1 件以上の行。先頭 {@link MAX_PLACE_LIST_ITEMS} 件まで表示する
+ */
+export function buildPlaceSelectPagePayload(labels: readonly string[]) {
+  const itemName = labels.slice(0, MAX_PLACE_LIST_ITEMS)
+  return {
+    containerTotalNum: 2,
+    textObject: [
+      new TextContainerProperty({
+        xPosition: 24,
+        yPosition: 12,
+        width: 528,
+        height: 36,
+        paddingLength: 2,
+        containerID: 40,
+        containerName: 'place-header',
+        content: `目的地を選択  ${GESTURE_ICONS.tap} 決定  ${GESTURE_ICONS.doubleTap} 戻る`,
+        textColor: 3,
+        zOrderIndex: 1,
+        isEventCapture: 0,
+      }),
+    ],
+    listObject: [
+      new ListContainerProperty({
+        xPosition: 24,
+        yPosition: 56,
+        width: 528,
+        height: 216,
+        paddingLength: 4,
+        containerID: 41,
+        containerName: 'place-list',
+        itemContainer: new ListItemContainerProperty({
+          itemCount: itemName.length,
+          itemWidth: 520,
+          isItemSelectBorderEn: 1,
+          itemName,
+        }),
+        isEventCapture: 1,
+        zOrderIndex: 2,
+      }),
+    ],
+    menuObject: new MenuContainerProperty({
+      menuItems: [new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_PLACE, itemName: '戻る' })],
     }),
   }
 }
