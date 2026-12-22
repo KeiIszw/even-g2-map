@@ -295,11 +295,10 @@ async function bootstrap(): Promise<void> {
         turnLines.push(`${step.transit.departureTime}発 (${nextDist})`)
       }
     } else if (step) {
+      // 運転中に読ませないよう、案内文は出さず矢印と距離だけにする
       turnLines.push(`${arrow} ${nextDist}`)
-      turnLines.push(step.instruction)
     } else {
       turnLines.push(`↑ ${nextDist}`)
-      turnLines.push(`${route.destination.name} 方面`)
     }
     if (progress?.offRoute) {
       turnLines.push('※ 再計算中…')
