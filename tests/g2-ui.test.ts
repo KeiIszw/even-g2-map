@@ -37,7 +37,7 @@ function mapPayload() {
     status: '12:00 車 OSM',
     turn: '→ 120m\n丸の内仲通り',
     footer: '残1.2km 15分 12:55着',
-  })
+  }, { avoidHighways: false, avoidTolls: false })
 }
 
 test('map page is 4 containers (mini map + 3 texts) and passes Even Hub SDK validation', () => {
@@ -116,8 +116,8 @@ test('map and talk menus collapse the four travel modes into one 移動方法 it
     'トーク画面',
     '移動方法',
     'ルート一覧',
-    '高速 切替',
-    '有料 切替',
+    '高速: 使う',
+    '有料: 使う',
     '地図切替',
     '向き切替',
     '案内終了',
@@ -176,11 +176,15 @@ function sampleRoute(overrides: Partial<RoutePlan>): RoutePlan {
 
 test('formatRouteOptionLabel renders duration, distance, tags and summary', () => {
   const highway = sampleRoute({ hasHighway: true, hasToll: true, summary: '首都高速' })
-  assert.equal(formatRouteOptionLabel(highway, 0, true), '● 1: 43分 41.9km [高速/有料] 首都高速')
+  assert.equal(formatRouteOptionLabel(highway, 0, true), '● 1: 43分 41.9km [高速あり/有料あり] 首都高速')
   const local = sampleRoute({ distanceMeters: 36_000, durationSeconds: 39 * 60, summary: '環状線' })
-  assert.equal(formatRouteOptionLabel(local, 1, false), '2: 39分 36.0km 環状線')
+  assert.equal(formatRouteOptionLabel(local, 1, false), '2: 39分 36.0km [高速不明/有料不明] 環状線')
   const long = sampleRoute({ durationSeconds: 65 * 60, distanceMeters: 80_000 })
-  assert.equal(formatRouteOptionLabel(long, 2, false), '3: 1時間5分 80.0km')
+  assert.equal(formatRouteOptionLabel(long, 2, false), '3: 1時間5分 80.0km [高速不明/有料不明]')
+  const walk = sampleRoute({ mode: 'walking', hasHighway: false, hasToll: false })
+  assert.equal(formatRouteOptionLabel(walk, 0, false), '1: 43分 41.9km')
+  const free = sampleRoute({ hasHighway: false, hasToll: false })
+  assert.equal(formatRouteOptionLabel(free, 0, false), '1: 43分 41.9km [高速なし/有料なし]')
 })
 
 test('route select page passes SDK validation with multiple routes and with none', () => {
@@ -192,14 +196,14 @@ test('route select page passes SDK validation with multiple routes and with none
   assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
   assert.equal(payload.containerTotalNum, 2)
   assert.equal(payload.textObject[0].containerID, 30)
-  assert.equal(payload.textObject[0].content, 'ルート候補 (高速:あり 有料:なし)')
+  assert.equal(payload.textObject[0].content, '高速: 使う  有料: 使わない')
   assert.equal(payload.listObject[0].containerID, 31)
   assert.equal(payload.listObject[0].isEventCapture, 1)
   assert.equal(payload.listObject[0].itemContainer?.itemCount, 2)
   assert.match(payload.listObject[0].itemContainer?.itemName?.[0] ?? '', /^● 1:/)
   assert.deepEqual(
     payload.menuObject.menuItems?.map((m) => m.itemName),
-    ['戻る', '高速 切替', '有料 切替'],
+    ['戻る', '高速: 使う', '有料: 使わない'],
   )
 
   const empty = buildRouteSelectPagePayload([], 0, { avoidHighways: false, avoidTolls: false })

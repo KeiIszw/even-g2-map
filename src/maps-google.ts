@@ -247,6 +247,17 @@ export function parseGoogleRoutesResponseList(
   return (response.routes ?? []).map((route) => convertGoogleRoute(route, origin, destination, mode))
 }
 
+/**
+ * ルート名か案内文に高速道路の名前が出てくるかを返す。
+ * Routes API は高速道路の有無を返さないため、見つかった時だけ「あり」と判断し、
+ * 見つからない時は「なし」と断定しない。一致例: `首都高速都心環状線` / `東名高速道路` / `圏央自動車道`
+ */
+function mentionsHighway(route: NonNullable<GoogleRoutesResponse['routes']>[number]): boolean {
+  const instructions =
+    route.legs?.flatMap((leg) => leg.steps ?? []).map((s) => s.navigationInstruction?.instructions) ?? []
+  return [route.description, ...instructions].some((text) => /高速|自動車道|首都高/.test(text ?? ''))
+}
+
 /** Google の 1 ルートを `RoutePlan` へ変換する。 */
 function convertGoogleRoute(
   route: NonNullable<GoogleRoutesResponse['routes']>[number],
@@ -298,6 +309,7 @@ function convertGoogleRoute(
     polyline,
     steps,
     summary: route.description?.trim() || undefined,
+    hasHighway: mentionsHighway(route) ? true : undefined,
     // 料金情報が返ったルートだけ有料と断定できる。返らない場合は不明（undefined）のままにする。
     hasToll: (route.travelAdvisory?.tollInfo?.estimatedPrice?.length ?? 0) > 0 ? true : undefined,
   }

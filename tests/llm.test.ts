@@ -170,3 +170,18 @@ test('parseNavIntentFromReply keeps avoidHighways / avoidTolls from NAV_JSON', (
     avoidTolls: false,
   })
 })
+
+test('parseDirectVoiceCommand accepts short phrases without a verb', () => {
+  assert.deepEqual(parseDirectVoiceCommand('横浜駅まで車で'), {
+    action: 'navigate',
+    destination: '横浜駅',
+    mode: 'driving',
+  })
+  assert.deepEqual(parseDirectVoiceCommand('高速なしで横浜駅まで車で'), {
+    action: 'navigate',
+    destination: '横浜駅',
+    mode: 'driving',
+    avoidHighways: true,
+  })
+  assert.deepEqual(parseDirectVoiceCommand('東京駅まで'), { action: 'navigate', destination: '東京駅' })
+})

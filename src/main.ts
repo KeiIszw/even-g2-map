@@ -70,7 +70,8 @@ import {
   resolveEffectiveSttProvider,
   STT_UNAVAILABLE_MESSAGE,
   transcribePcm,
-  transcribeViaBrowserSpeech,
+  startBrowserSpeech,
+  type BrowserSpeechSession,
 } from './stt.ts'
 import type {
   AppConfig,
@@ -179,8 +180,10 @@ async function bootstrap(): Promise<void> {
   let pendingTranscript = ''
   /** 録音を始めた画面。破棄したときに G2 をこの画面へ戻す（地図運転中の誤認識で画面が変わりっぱなしになるのを防ぐ）。 */
   let voiceOriginScreen: 'map' | 'talk' = 'map'
-  /** ブラウザ音声認識で聞き取り中か（G2 PCM 録音と区別し、長押し解除で PCM 停止処理に入らないため）。 */
-  let browserSpeechActive = false
+  /** 進行中のブラウザ音声認識。G2 の PCM 録音中や待機中は null。 */
+  let browserSpeech: BrowserSpeechSession | null = null
+  /** ブラウザ音声認識が聞き取り途中のテキスト。 */
+  let partialTranscript = ''
   let pcmChunks: Uint8Array[] = []
   let statusLevel: 'ok' | 'busy' | 'err' = 'ok'
   let statusText = bridge ? 'G2接続済み' : 'ブラウザプレビュー'
@@ -230,7 +233,7 @@ async function bootstrap(): Promise<void> {
     if (voiceState === 'recording') {
       return {
         status: `${clockLabel()} REC`,
-        turn: '● 録音中…\n話してください',
+        turn: `● 録音中…\n${partialTranscript ? truncate(partialTranscript, 24) : '話してください'}`,
         footer: `STT: ${effectiveSttLabel(resolveEffectiveSttProvider(config, isBrowserSpeechSupported()))}`,
       }
     }
@@ -296,7 +299,9 @@ async function bootstrap(): Promise<void> {
 
   const buildTalkPages = (): string[] => {
     if (voiceState === 'recording') {
-      return ['● 録音中…\n目的地や質問を話してください。']
+      return [
+        `● 録音中…\n${partialTranscript ? truncate(partialTranscript, CONFIRM_DISPLAY_MAX_CHARS) : '目的地や質問を話してください。'}`,
+      ]
     }
     if (voiceState === 'transcribing') {
       return ['音声を文字起こししています…']
@@ -394,6 +399,8 @@ async function bootstrap(): Promise<void> {
     }
 
     const mapTexts = buildMapHudTexts()
+    // G2 メニューの「高速: 使う」等を現在の設定に合わせる
+    await display.setRoadOptions(currentRouteOptions(), mapTexts)
     const talkTexts = buildTalkHudTexts()
 
     ui?.syncState({
@@ -514,7 +521,7 @@ async function bootstrap(): Promise<void> {
     await saveConfig(config, bridge)
     ui?.syncSettingsForm(config)
     const label = key === 'avoidHighways' ? '高速道路' : '有料道路'
-    setStatus('ok', `${label}: ${config[key] ? 'なし' : 'あり'}`)
+    setStatus('ok', `${label}: ${config[key] ? '使わない' : '使う'}`)
     if (route && config.travelMode === 'driving') {
       await rerouteCurrentDestination(true)
     } else {
@@ -846,17 +853,26 @@ async function bootstrap(): Promise<void> {
   const runBrowserSpeechInput = async (origin: 'map' | 'talk' = currentVoiceOrigin()) => {
     if (voiceState !== 'idle') return
     voiceOriginScreen = origin
-    browserSpeechActive = true
+    partialTranscript = ''
     voiceState = 'recording'
     setStatus('busy', '音声認識中…（話してください）')
-    await refreshAllViews()
+    // 画面更新を待つ間に離されても停止できるよう、また iOS がタップ操作として扱うよう、先に開始する
+    const session = startBrowserSpeech(config.sttLanguage, (text) => {
+      partialTranscript = text
+      setStatus('busy', '音声認識中…', `聞き取り中: ${text}`)
+      scheduleMapRender()
+    })
+    browserSpeech = session
+    void refreshAllViews()
     try {
-      const transcript = await transcribeViaBrowserSpeech(config.sttLanguage)
-      browserSpeechActive = false
+      const transcript = await session.result
+      browserSpeech = null
+      partialTranscript = ''
       await beginTranscriptConfirmation(transcript)
     } catch (error) {
       voiceState = 'idle'
-      browserSpeechActive = false
+      browserSpeech = null
+      partialTranscript = ''
       const message = error instanceof Error ? error.message : String(error)
       setStatus('err', 'STTエラー', message)
       await refreshAllViews()
@@ -899,7 +915,11 @@ async function bootstrap(): Promise<void> {
   }
 
   const stopVoiceRecordingAndSubmit = async () => {
-    if (!bridge || voiceState !== 'recording' || browserSpeechActive) return
+    if (browserSpeech) {
+      browserSpeech.stop()
+      return
+    }
+    if (!bridge || voiceState !== 'recording') return
     try {
       await bridge.audioControl(false)
     } catch {
@@ -924,8 +944,6 @@ async function bootstrap(): Promise<void> {
   }
 
   const toggleVoiceRecording = async () => {
-    // ブラウザ音声認識は無音で自動終了する 1 回完結の入力なので、録音中の再押下は無視する
-    if (browserSpeechActive) return
     // 確認中にもう一度押したら、認識結果を捨てて録り直す
     if (voiceState === 'confirming') {
       await rerecordFromConfirmation()
@@ -1047,12 +1065,13 @@ async function bootstrap(): Promise<void> {
   }
 
   // ---- G2 初期画面構築 & イベント購読 ----------------------------------------
+  await display.setRoadOptions(currentRouteOptions(), buildMapHudTexts())
   await display.initMapScreen(buildMapHudTexts())
 
   if (bridge) {
     bridge.onEvenHubEvent((event: EvenHubEvent) => {
       // 1. マイク PCM フレーム蓄積
-      if (event.audioEvent && voiceState === 'recording' && !browserSpeechActive) {
+      if (event.audioEvent && voiceState === 'recording' && !browserSpeech) {
         pcmChunks.push(event.audioEvent.audioPcm)
         return
       }
@@ -1251,7 +1270,7 @@ async function bootstrap(): Promise<void> {
     }
     if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
       ignoreSingleClickUntil = now + GESTURE_CLICK_GUARD_MS
-      if (voiceState === 'recording' && !browserSpeechActive) {
+      if (voiceState === 'recording') {
         await stopVoiceRecordingAndSubmit()
       }
       return
@@ -1266,6 +1285,12 @@ async function bootstrap(): Promise<void> {
     }
 
     if (eventType === OsEventTypeList.CLICK_EVENT && now < ignoreSingleClickUntil) {
+      return
+    }
+
+    // ブラウザ音声認識の聞き取り中は、タップで話し終わりにできる
+    if (browserSpeech && eventType === OsEventTypeList.CLICK_EVENT) {
+      browserSpeech.stop()
       return
     }
 

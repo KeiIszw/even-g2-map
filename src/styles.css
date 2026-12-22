@@ -259,6 +259,13 @@ button.active-chip {
   color: #ffffff;
 }
 
+/* 高速・有料を「使わない」設定にしているチップ */
+button.avoided-chip {
+  border-color: var(--warn);
+  color: var(--warn);
+  text-decoration: line-through;
+}
+
 button.danger {
   border-color: var(--danger);
   color: var(--danger);

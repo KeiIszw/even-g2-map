@@ -182,8 +182,34 @@ export class G2DisplayController {
   private lastImagePushedAt = 0
   private retryTimer: number | null = null
 
+  /** 地図画面のメニューに表示する高速・有料の設定。 */
+  private roadOptions: RouteOptions = { avoidHighways: false, avoidTolls: false }
+
   constructor(bridge: EvenAppBridge | null) {
     this.bridge = bridge
+  }
+
+  /**
+   * 地図画面のメニューに出す高速・有料の設定を更新する。
+   * メニューはページ構築時にしか差し替えられないため、地図表示中に値が変わった時だけ作り直す。
+   *
+   * @param texts 作り直す地図画面に表示するテキスト
+   */
+  async setRoadOptions(options: RouteOptions, texts: MapHudTexts): Promise<void> {
+    if (
+      options.avoidHighways === this.roadOptions.avoidHighways &&
+      options.avoidTolls === this.roadOptions.avoidTolls
+    ) {
+      return
+    }
+    this.roadOptions = { ...options }
+    if (!this.bridge || !this.initialized || this.currentScreen !== 'map') return
+    this.lastTexts.clear()
+    this.lastMapHash = -1
+    const ok = await this.bridge.rebuildPageContainer(
+      new RebuildPageContainer(buildMapPagePayload(texts, this.roadOptions)),
+    )
+    if (ok) this.rememberMapTexts(texts)
   }
 
   /** 現在の表示画面モードを返す。 */
@@ -205,7 +231,7 @@ export class G2DisplayController {
       return true
     }
 
-    const payload = buildMapPagePayload(texts)
+    const payload = buildMapPagePayload(texts, this.roadOptions)
     const result = await this.bridge.createStartUpPageContainer(
       new CreateStartUpPageContainer(payload),
     )
@@ -233,7 +259,7 @@ export class G2DisplayController {
 
     if (!this.bridge) return
     const ok = await this.bridge.rebuildPageContainer(
-      new RebuildPageContainer(buildMapPagePayload(texts)),
+      new RebuildPageContainer(buildMapPagePayload(texts, this.roadOptions)),
     )
     if (ok) {
       this.rememberMapTexts(texts)
@@ -473,8 +499,10 @@ export class G2DisplayController {
  *
  * zOrderIndex は地図→ターン→ステータス→フッタの順。イベント捕捉（ジェスチャー受信）は
  * 画面で最も目に入るターン案内コンテナ 1 つだけに持たせる（SDK 規約: 1 ページ 1 つ）。
+ *
+ * @param options 高速・有料の設定（メニュー項目に「使う/使わない」で表示）
  */
-export function buildMapPagePayload(texts: MapHudTexts) {
+export function buildMapPagePayload(texts: MapHudTexts, options: RouteOptions) {
   const L = MAP_HUD_LAYOUT
   return {
     containerTotalNum: 4,
@@ -535,8 +563,7 @@ export function buildMapPagePayload(texts: MapHudTexts) {
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_TALK, itemName: 'トーク画面' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_MODE_SELECT, itemName: '移動方法' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_ROUTE_SELECT, itemName: 'ルート一覧' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_HIGHWAY, itemName: '高速 切替' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_TOLL, itemName: '有料 切替' }),
+        ...roadOptionMenuItems(options),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_MAP_PROVIDER, itemName: '地図切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_ORIENTATION, itemName: '向き切替' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.STOP_NAVIGATION, itemName: '案内終了' }),
@@ -668,6 +695,30 @@ export function buildModeSelectPagePayload(currentMode: TravelMode) {
   }
 }
 
+/** 高速・有料の設定を表す共通の文言。例: `高速: 使わない`（スマホと G2 で同じ表記にする）。 */
+export function roadOptionLabel(road: '高速' | '有料', isAvoided: boolean): string {
+  return `${road}: ${isAvoided ? '使わない' : '使う'}`
+}
+
+/** 高速・有料の設定を切り替える G2 メニュー項目（表示は現在の設定、選ぶと反転する）。 */
+function roadOptionMenuItems(options: RouteOptions): MenuItemProperty[] {
+  return [
+    new MenuItemProperty({
+      itemID: G2_MENU_ID.TOGGLE_HIGHWAY,
+      itemName: roadOptionLabel('高速', options.avoidHighways),
+    }),
+    new MenuItemProperty({
+      itemID: G2_MENU_ID.TOGGLE_TOLL,
+      itemName: roadOptionLabel('有料', options.avoidTolls),
+    }),
+  ]
+}
+
+/** ルートがその道路を含むかを「あり/なし/不明」で表す。地図 API が情報を返さなければ不明。 */
+function roadUsageLabel(road: '高速' | '有料', isUsed: boolean | undefined): string {
+  return `${road}${isUsed === undefined ? '不明' : isUsed ? 'あり' : 'なし'}`
+}
+
 /** 秒数を「43分」「1時間5分」の短い表記にする（切り上げではなく四捨五入）。 */
 function formatDurationShort(seconds: number): string {
   const minutes = Math.max(1, Math.round(seconds / 60))
@@ -680,18 +731,22 @@ function formatDurationShort(seconds: number): string {
 /**
  * 候補ルート 1 件を G2 リスト・スマホ一覧共通の 1 行文字列にする。
  *
- * 例: `● 1: 43分 41.9km [高速/有料] 首都高速`（選択中）/ `2: 39分 36.0km 環状線`
+ * 例: `● 1: 43分 41.9km [高速あり/有料なし] 首都高速`（選択中・車）/ `2: 39分 3.0km 環状線`（徒歩）
+ * 高速・有料は車ルートにだけ表示する。
  *
  * @param plan 候補ルート
  * @param index 0 始まりの順位（表示は 1 始まり）
  * @param isSelected 選択中なら先頭に `● ` を付ける
  */
 export function formatRouteOptionLabel(plan: RoutePlan, index: number, isSelected: boolean): string {
-  const tags = [plan.hasHighway ? '高速' : '', plan.hasToll ? '有料' : ''].filter(Boolean)
+  const roads =
+    plan.mode === 'driving'
+      ? `[${roadUsageLabel('高速', plan.hasHighway)}/${roadUsageLabel('有料', plan.hasToll)}]`
+      : ''
   const parts = [
     `${isSelected ? '● ' : ''}${index + 1}: ${formatDurationShort(plan.durationSeconds)}`,
     `${(plan.distanceMeters / 1000).toFixed(1)}km`,
-    tags.length > 0 ? `[${tags.join('/')}]` : '',
+    roads,
     plan.summary ?? '',
   ].filter((part) => part.length > 0)
   return parts.join(' ')
@@ -705,7 +760,7 @@ export function formatRouteOptionLabel(plan: RoutePlan, index: number, isSelecte
  *
  * @param routes 候補ルート（先頭 {@link MAX_ROUTE_LIST_ITEMS} 件まで）
  * @param selectedIndex 選択中の index
- * @param options 高速・有料の回避設定（見出しに「あり/なし」で表示）
+ * @param options 高速・有料の回避設定（見出しに「使う/使わない」で表示）
  */
 export function buildRouteSelectPagePayload(
   routes: readonly RoutePlan[],
@@ -721,7 +776,7 @@ export function buildRouteSelectPagePayload(
       : [ROUTE_LIST_EMPTY_LABEL]
   const header =
     shown.length > 0
-      ? `ルート候補 (高速:${options.avoidHighways ? 'なし' : 'あり'} 有料:${options.avoidTolls ? 'なし' : 'あり'})`
+      ? `${roadOptionLabel('高速', options.avoidHighways)}  ${roadOptionLabel('有料', options.avoidTolls)}`
       : 'ルート候補なし'
   return {
     containerTotalNum: 2,
@@ -762,8 +817,7 @@ export function buildRouteSelectPagePayload(
     menuObject: new MenuContainerProperty({
       menuItems: [
         new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_ROUTE, itemName: '戻る' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_HIGHWAY, itemName: '高速 切替' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_TOLL, itemName: '有料 切替' }),
+        ...roadOptionMenuItems(options),
       ],
     }),
   }

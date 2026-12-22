@@ -22,17 +22,20 @@ export const MIN_RECORDING_SECONDS = 0.3
 export type EffectiveSttProvider = 'groq' | 'bridge' | 'browser' | 'none'
 
 /** Web Speech API の最小限の型（lib.dom に SpeechRecognition が無い環境でも型検査を通すため）。 */
-interface SpeechRecognitionLike {
+export interface SpeechRecognitionLike {
   lang: string
   interimResults: boolean
   maxAlternatives: number
+  onstart: (() => void) | null
   onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
   onerror: ((event: { error?: string }) => void) | null
   onend: (() => void) | null
   start(): void
   stop(): void
+  /** 古い実装には無いことがある。 */
+  abort?(): void
 }
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+export type SpeechRecognitionCtor = new () => SpeechRecognitionLike
 
 /** `SpeechRecognition`（Chrome は `webkitSpeechRecognition`）のコンストラクタを返す。無ければ null。 */
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
@@ -86,57 +89,163 @@ export function effectiveSttLabel(provider: EffectiveSttProvider): string {
   }
 }
 
+/** ブラウザ音声認識が使えない環境で案内する代替手段。 */
+const SPEECH_ALTERNATIVE_HINT = '設定タブの音声認識で Groq か Bridge を設定すると G2 のマイクで使えます。'
+
 /** STT が使えないときにユーザーへ見せる案内文。 */
 export const STT_UNAVAILABLE_MESSAGE =
   'STT未設定: 設定タブで Groq API キーを入力してください（または文字入力をご利用ください）。'
 
 /**
- * ブラウザ音声認識（Web Speech API）で 1 回だけ聞き取って文字列にする。
+ * ブラウザ音声認識の打ち切り時間（ミリ秒）。
+ *
+ * アプリ内 WebView の音声認識は、API があっても開始・確定・終了の通知が届かないことがある。
+ * 通知だけを待つと録音中のまま止まるため、各段階に上限を設ける。
+ */
+export interface BrowserSpeechLimits {
+  /** 開始の通知を待つ上限。初回はマイク許可の操作を挟むため長めにする。 */
+  startMs: number
+  /** 開始後、最初の言葉を待つ上限。 */
+  firstWordMs: number
+  /** 最後に言葉が増えてから、話し終わりとみなすまでの時間。 */
+  silenceMs: number
+  /** 開始後の聞き取り全体の上限。 */
+  totalMs: number
+  /** 停止を指示してから、終了の通知を待つ上限。 */
+  stopMs: number
+}
+
+const DEFAULT_SPEECH_LIMITS: BrowserSpeechLimits = {
+  startMs: 10_000,
+  firstWordMs: 8_000,
+  silenceMs: 2_000,
+  totalMs: 30_000,
+  stopMs: 1_500,
+}
+
+/** 進行中のブラウザ音声認識。 */
+export interface BrowserSpeechSession {
+  /** 認識テキスト。非対応・権限拒否・無音・応答なしの場合は Error で reject する。 */
+  result: Promise<string>
+  /** 聞き取りを終え、それまでに聞き取れた内容で確定する。 */
+  stop: () => void
+}
+
+/**
+ * ブラウザ音声認識（Web Speech API）で 1 回だけ聞き取る。
  *
  * G2 の PCM は使わず、端末（スマホ/PC）のマイクを使う。API キー不要。
+ * 終了の通知が届かない環境でも、`limits` の時間で必ず `result` が確定する。
  *
  * @param language 認識言語（例: `ja`。空なら `ja-JP`）
- * @returns 認識テキスト（前後空白除去済み）
- * @throws 非対応・権限拒否・無音・認識失敗時に Error を送出
+ * @param onPartial 聞き取り途中のテキストの通知先
+ * @param limits 打ち切り時間（テストで短縮する）
+ * @param Ctor 音声認識の実装（テストで差し替える）
  */
-export function transcribeViaBrowserSpeech(language: string): Promise<string> {
-  const Ctor = getSpeechRecognitionCtor()
+export function startBrowserSpeech(
+  language: string,
+  onPartial: (text: string) => void = () => undefined,
+  limits: BrowserSpeechLimits = DEFAULT_SPEECH_LIMITS,
+  Ctor: SpeechRecognitionCtor | null = getSpeechRecognitionCtor(),
+): BrowserSpeechSession {
   if (!Ctor) {
-    return Promise.reject(new Error('このブラウザは音声認識に対応していません。'))
+    return {
+      result: Promise.reject(new Error('このブラウザは音声認識に対応していません。')),
+      stop: () => undefined,
+    }
   }
-  return new Promise<string>((resolve, reject) => {
-    const recognition = new Ctor()
-    // 'ja' のような短い言語コードより地域付きの方が Chrome で安定するため補う
-    recognition.lang = !language || language === 'ja' ? 'ja-JP' : language
-    recognition.interimResults = false
-    recognition.maxAlternatives = 1
+  const recognition = new Ctor()
+  // 'ja' のような短い言語コードより地域付きの方が Chrome で安定するため補う
+  recognition.lang = !language || language === 'ja' ? 'ja-JP' : language
+  // 確定結果が届かない環境でも途中結果を使えるようにする
+  recognition.interimResults = true
+  recognition.maxAlternatives = 1
 
+  let stop: () => void = () => undefined
+  const result = new Promise<string>((resolve, reject) => {
     let transcript = ''
     let failure: string | null = null
-    recognition.onresult = (event) => {
-      transcript = (event.results[0]?.[0]?.transcript ?? '').trim()
-    }
-    recognition.onerror = (event) => {
-      failure = event.error ?? 'unknown'
-    }
-    // onend は成功・失敗・無音のいずれでも最後に必ず呼ばれるため、ここで結果を確定する
-    recognition.onend = () => {
+    let started = false
+    let stopping = false
+    let settled = false
+    /** 次の段階へ進むたびに掛け直す待ち時間。 */
+    let phaseTimer: ReturnType<typeof setTimeout> | undefined
+    let totalTimer: ReturnType<typeof setTimeout> | undefined
+
+    const settle = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(phaseTimer)
+      clearTimeout(totalTimer)
       if (transcript) {
         resolve(transcript)
       } else if (failure === 'not-allowed' || failure === 'service-not-allowed') {
-        reject(new Error('マイクの使用が許可されていません。ブラウザの権限を確認してください。'))
+        reject(new Error(`マイクまたは音声認識が許可されていません。${SPEECH_ALTERNATIVE_HINT}`))
       } else if (failure && failure !== 'no-speech' && failure !== 'aborted') {
-        reject(new Error(`音声認識エラー: ${failure}`))
+        reject(new Error(`音声認識エラー: ${failure}。${SPEECH_ALTERNATIVE_HINT}`))
+      } else if (!started) {
+        reject(new Error(`ブラウザ音声認識が始まりませんでした。${SPEECH_ALTERNATIVE_HINT}`))
       } else {
-        reject(new Error('音声を認識できませんでした。'))
+        reject(new Error(`音声を聞き取れませんでした。続く場合は、${SPEECH_ALTERNATIVE_HINT}`))
       }
     }
+    const waitAtMost = (ms: number, onTimeout: () => void) => {
+      clearTimeout(phaseTimer)
+      phaseTimer = setTimeout(onTimeout, ms)
+    }
+    /** 終了の通知が来ないまま確定する。マイクを掴んだままにしないよう中断も指示する。 */
+    const giveUpWaiting = () => {
+      settle()
+      try {
+        recognition.abort?.()
+      } catch {
+        // 既に終了している場合は何もしなくてよい
+      }
+    }
+    stop = () => {
+      if (settled || stopping) return
+      stopping = true
+      waitAtMost(limits.stopMs, giveUpWaiting)
+      try {
+        recognition.stop()
+      } catch {
+        giveUpWaiting()
+      }
+    }
+    const markStarted = () => {
+      if (started || settled) return
+      started = true
+      if (stopping) return
+      waitAtMost(limits.firstWordMs, stop)
+      totalTimer = setTimeout(stop, limits.totalMs)
+    }
+
+    recognition.onstart = markStarted
+    recognition.onresult = (event) => {
+      if (settled) return
+      markStarted()
+      const heard = Array.from(event.results, (r) => r[0]?.transcript ?? '').join('').trim()
+      if (!heard || heard === transcript) return
+      transcript = heard
+      onPartial(heard)
+      if (!stopping) waitAtMost(limits.silenceMs, stop)
+    }
+    recognition.onerror = (event) => {
+      failure = event.error ?? 'unknown'
+      // エラー後に終了の通知が来ない場合に備える
+      if (!settled) waitAtMost(limits.stopMs, giveUpWaiting)
+    }
+    recognition.onend = settle
+
+    waitAtMost(limits.startMs, giveUpWaiting)
     try {
       recognition.start()
     } catch (error) {
-      reject(error instanceof Error ? error : new Error(String(error)))
+      failure = error instanceof Error ? error.message : String(error)
+      settle()
     }
   })
+  return { result, stop: () => stop() }
 }
 
 /**

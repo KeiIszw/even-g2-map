@@ -20,7 +20,7 @@
 import { backendLabel, isBackendConfigured } from './config.ts'
 import type { CompassState } from './compass.ts'
 import { distanceMeters, formatDistance } from './geo.ts'
-import { formatRouteOptionLabel, MAP_HUD_LAYOUT, type MapHudTexts } from './g2-ui.ts'
+import { formatRouteOptionLabel, MAP_HUD_LAYOUT, roadOptionLabel, type MapHudTexts } from './g2-ui.ts'
 import { resolveEffectiveMapProvider } from './maps.ts'
 import { PhoneMapController } from './phone-map.ts'
 import { effectiveSttLabel, resolveEffectiveSttProvider, type EffectiveSttProvider } from './stt.ts'
@@ -190,8 +190,8 @@ export function mountCompanionUi(
             <button type="button" data-mode="transit">公共交通</button>
           </div>
           <div class="row-wrap" style="margin-top:8px;">
-            <button type="button" id="btn-toggle-highway" title="車ルートで高速道路を使うか">高速: あり</button>
-            <button type="button" id="btn-toggle-toll" title="車ルートで有料道路を使うか">有料: あり</button>
+            <button type="button" id="btn-toggle-highway" title="車ルートで高速道路を使うか">高速: 使う</button>
+            <button type="button" id="btn-toggle-toll" title="車ルートで有料道路を使うか">有料: 使う</button>
           </div>
           <p id="road-option-hint" class="hint" style="display:none;">高速・有料の指定は車モードのルートにのみ反映されます。</p>
           <div class="row-wrap" style="margin-top:8px;">
@@ -748,12 +748,17 @@ export function mountCompanionUi(
         ? ''
         : 'none'
 
-    // 高速/有料チップ: 「なし」を避ける設定として強調する。車以外では効かない旨を注記する
+    // 高速/有料チップ: 他のチップと同じく「使う」を緑、「使わない」を取り消し線付きの暗色で示す
     const { avoidHighways, avoidTolls } = state.config
-    btnToggleHighway.textContent = `高速: ${avoidHighways ? 'なし' : 'あり'}`
-    btnToggleToll.textContent = `有料: ${avoidTolls ? 'なし' : 'あり'}`
-    btnToggleHighway.classList.toggle('active-chip', avoidHighways)
-    btnToggleToll.classList.toggle('active-chip', avoidTolls)
+    btnToggleHighway.textContent = roadOptionLabel('高速', avoidHighways)
+    btnToggleToll.textContent = roadOptionLabel('有料', avoidTolls)
+    for (const [btn, isAvoided] of [
+      [btnToggleHighway, avoidHighways],
+      [btnToggleToll, avoidTolls],
+    ] as const) {
+      btn.classList.toggle('active-chip', !isAvoided)
+      btn.classList.toggle('avoided-chip', isAvoided)
+    }
     roadOptionHint.style.display = state.config.travelMode === 'driving' ? 'none' : 'block'
 
     // ルート候補の文字一覧（1 件以上あるときだけカードを出す）
@@ -806,7 +811,7 @@ export function mountCompanionUi(
     const canUseVoice = state.g2Connected || sttProvider === 'browser'
     voiceRecBtn.textContent = state.isRecording
       ? sttProvider === 'browser'
-        ? '聞き取り中…（話してください）'
+        ? '聞き取りを終える'
         : '録音を停止して送信'
       : sttProvider === 'browser'
         ? '音声入力 (ブラウザ音声認識)'
@@ -814,8 +819,6 @@ export function mountCompanionUi(
           ? '音声録音を開始 (G2/Phone)'
           : '音声入力 (G2接続 または STT設定が必要)'
     voiceRecBtn.disabled = !canUseVoice && !state.isRecording
-    // 聞き取りは無音で自動終了するため、ブラウザ音声認識中は停止ボタンとして使わせない
-    if (state.isRecording && sttProvider === 'browser') voiceRecBtn.disabled = true
 
     // 設定カードの実効動作バッジ（未設定でも何が使われるかを示す）
     effectiveBackendEl.textContent = isBackendConfigured(state.config)
