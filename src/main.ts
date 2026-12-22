@@ -6,7 +6,9 @@
  * コンテキストメニュー、ジェスチャーイベントを統合制御する。
  * PC ブラウザ単体で開いた場合は Even Bridge なしで安全にプレビュー起動する。
  *
- * 音声入力は文字起こし後に自動送信せず、ユーザーが「送信」か「破棄」を選ぶ確認状態を挟む。
+ * 音声入力の行き先は、録音を始めた画面で決まる。
+ * - マップ画面: AI バックエンドへは送らず、端末内で解釈して場所の検索結果を一覧表示する。
+ * - トーク画面: 自動送信せず、「送信」か「破棄」を選ぶ確認状態を挟んでから AI へ送る。
  * ルートは複数候補を保持し、高速・有料道路の回避設定を検索へ反映する。
  *
  * 副作用: DOM 描画、位置情報購読、外部 API（地図・STT・AI）通信、G2 デバイス制御。
@@ -55,7 +57,7 @@ import {
   formatEta,
   maneuverArrow,
 } from './geo.ts'
-import { parseDefaultNavFallback, sendChatMessage } from './llm.ts'
+import { parseDefaultNavFallback, parseDirectVoiceCommand, sendChatMessage } from './llm.ts'
 import { G2MapRenderer } from './map-renderer.ts'
 import {
   computeRoutes,
@@ -102,6 +104,12 @@ const NAV_ONLY_MODE_MESSAGE =
 
 /** トーク画面 1 ページあたりの目安文字数（576×204 の G2 テキスト領域向け）。 */
 const TALK_PAGE_CHAR_BUDGET = 160
+
+/** マップ画面に失敗理由を出しておく時間（ミリ秒）。読み終えたらターン案内へ戻す。 */
+const MAP_NOTICE_MS = 8_000
+
+/** マップ画面の左上（252×92）に収まるお知らせの最大文字数。 */
+const MAP_NOTICE_MAX_CHARS = 30
 
 /** 確認画面で G2 に表示する認識結果の最大文字数（本文領域に「操作ガイド」と併せて収まる量）。 */
 const CONFIRM_DISPLAY_MAX_CHARS = 100
@@ -180,7 +188,7 @@ async function bootstrap(): Promise<void> {
   let voiceState: 'idle' | 'recording' | 'transcribing' | 'confirming' | 'thinking' = 'idle'
   /** 文字起こし完了後、送信/破棄の確定待ちになっている認識結果。 */
   let pendingTranscript = ''
-  /** 録音を始めた画面。破棄したときに G2 をこの画面へ戻す（地図運転中の誤認識で画面が変わりっぱなしになるのを防ぐ）。 */
+  /** 録音を始めた画面。マップなら場所検索、トークなら AI への送信確認へ進む。 */
   let voiceOriginScreen: 'map' | 'talk' = 'map'
   /** 進行中のブラウザ音声認識。G2 の PCM 録音中や待機中は null。 */
   let browserSpeech: BrowserSpeechSession | null = null
@@ -190,6 +198,9 @@ async function bootstrap(): Promise<void> {
   let statusLevel: 'ok' | 'busy' | 'err' = 'ok'
   let statusText = bridge ? 'G2接続済み' : 'ブラウザプレビュー'
   let bannerText = ''
+  /** マップ画面の左上に、ターン案内の代わりに一時表示するお知らせ。空なら出さない。 */
+  let mapNotice = ''
+  let mapNoticeTimer: number | null = null
   let simTimer: number | null = null
   let simPolyIndex = 0
   let rerouting = false
@@ -254,6 +265,8 @@ async function bootstrap(): Promise<void> {
     }
 
     const status = `${clockLabel()} ${modeLabel} ${provider}`
+
+    if (mapNotice) return { status, turn: mapNotice, footer: ' ' }
 
     if (!route) {
       // 操作ガイドやズーム/向きは運転視界の邪魔なので出さない（footer の空白は透過表示）
@@ -387,10 +400,30 @@ async function bootstrap(): Promise<void> {
     route = plans[selectedRouteIndex] ?? null
   }
 
+  /**
+   * マップ画面のお知らせを差し替える。
+   *
+   * @param text 表示文。空文字なら消す
+   * @param durationMs 自動で消すまでの時間。省略時は次に差し替えるまで残す
+   */
+  const setMapNotice = (text: string, durationMs?: number) => {
+    if (mapNoticeTimer !== null) window.clearTimeout(mapNoticeTimer)
+    mapNoticeTimer = null
+    mapNotice = truncate(text, MAP_NOTICE_MAX_CHARS)
+    if (durationMs === undefined) return
+    mapNoticeTimer = window.setTimeout(() => {
+      setMapNotice('')
+      scheduleMapRender()
+    }, durationMs)
+  }
+
+  /** スマホの状態欄を更新する。失敗は G2 のマップ画面にも一時表示する。 */
   const setStatus = (level: 'ok' | 'busy' | 'err', text: string, banner = '') => {
     statusLevel = level
     statusText = text
     bannerText = banner
+    if (level === 'err') setMapNotice(`⚠ ${banner || text}`, MAP_NOTICE_MS)
+    else if (mapNotice) setMapNotice('')
   }
 
   const refreshAllViews = async () => {
@@ -595,7 +628,22 @@ async function bootstrap(): Promise<void> {
     await refreshAllViews()
   }
 
-  const applyNavIntent = async (intent: NavIntent) => {
+  /**
+   * 解析済みのナビ指示を実行する。
+   *
+   * @param intent 目的地設定・移動手段変更・案内終了のいずれか
+   * @param source 指示の出どころ。`talk` は候補 1 件なら即案内し、失敗を会話にも書く。
+   *   `map` は 1 件でも必ず検索結果を表示し、会話には何も書かない
+   */
+  const applyNavIntent = async (intent: NavIntent, source: 'talk' | 'map' = 'talk') => {
+    const reportFailure = async (title: string, detail: string) => {
+      if (source === 'talk') {
+        await reportNavFailure(title, detail)
+        return
+      }
+      setStatus('err', title, detail)
+      await refreshAllViews()
+    }
     if (intent.action === 'stop') {
       stopNavigation()
       return
@@ -620,15 +668,16 @@ async function bootstrap(): Promise<void> {
         ui?.syncSettingsForm(config)
       }
       setStatus('busy', `「${intent.destination}」を検索中…`)
+      if (source === 'map') setMapNotice(`検索中…\n${intent.destination}`)
       await refreshAllViews()
       try {
         const found = await searchPlaces(intent.destination, fix, config)
         if (found.length === 0) {
-          await reportNavFailure('目的地未検出', `「${intent.destination}」が見つかりませんでした。`)
+          await reportFailure('目的地未検出', `「${intent.destination}」が見つかりませんでした。`)
           return
         }
         // 会話からの指示で候補が 1 件なら選ぶ余地がないので、そのまま案内を始める
-        if (found.length === 1) {
+        if (source === 'talk' && found.length === 1) {
           candidates = found
           if (await startRouteTo(found[0], nextMode)) ui?.setActiveTab('nav')
           else await reportNavFailure(statusText, bannerText)
@@ -637,7 +686,7 @@ async function bootstrap(): Promise<void> {
         await presentCandidates(found, nextMode)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        await reportNavFailure('目的地検索失敗', `目的地を検索できませんでした: ${message}`)
+        await reportFailure('目的地検索失敗', `目的地を検索できませんでした: ${message}`)
       }
     }
   }
@@ -813,15 +862,34 @@ async function bootstrap(): Promise<void> {
     display.getScreenMode() === 'talk' ? 'talk' : 'map'
 
   /**
-   * 文字起こし結果を確認状態にして、G2 とスマホの両方へ「送信/破棄」の選択を出す。
-   * 誤認識がそのまま AI やルート検索へ流れないよう、STT 完了後は必ずここを通す。
+   * マップ画面での発話を、AI バックエンドを使わずに処理する。
+   * 「〇〇まで車で」「徒歩に変更」「案内終了」は端末内で解釈し、それ以外は全文を場所名として検索する。
    */
-  const beginTranscriptConfirmation = async (transcript: string) => {
+  const handleMapVoice = async (transcript: string) => {
+    const placeName = transcript.replace(/[。、！!？?\s]+$/g, '')
+    const intent = parseDirectVoiceCommand(transcript) ?? {
+      action: 'navigate' as const,
+      destination: placeName,
+    }
+    await applyNavIntent(intent, 'map')
+  }
+
+  /**
+   * 文字起こし結果を次の処理へ渡す。
+   * マップ画面で録音したものは、結果の一覧で選ぶこと自体が確認になるので、すぐ場所を検索する。
+   * トーク画面のものは、誤認識がそのまま AI へ流れないよう「送信/破棄」の選択を挟む。
+   */
+  const handleTranscript = async (transcript: string) => {
     const text = transcript.trim()
     if (!text) {
       voiceState = 'idle'
       setStatus('err', '認識結果が空です', '音声を認識できませんでした。もう一度話してください。')
       await refreshAllViews()
+      return
+    }
+    if (voiceOriginScreen === 'map') {
+      voiceState = 'idle'
+      await handleMapVoice(text)
       return
     }
     pendingTranscript = text
@@ -857,18 +925,13 @@ async function bootstrap(): Promise<void> {
     await handleSendTalkText(finalText)
   }
 
-  /** 確認中の認識結果を破棄する。録音を始めた画面が地図だった場合は G2 を地図へ戻す。 */
+  /** 確認中の認識結果を破棄し、G2 を通常のトーク画面へ戻す。 */
   const discardPendingTranscript = async () => {
     if (voiceState !== 'confirming') return
     pendingTranscript = ''
     voiceState = 'idle'
     setStatus('ok', '破棄しました')
-    if (voiceOriginScreen === 'map') {
-      await display.showMapScreen(buildMapHudTexts())
-      ui?.setActiveTab('nav')
-    } else {
-      await showTalkOnG2()
-    }
+    await showTalkOnG2()
     await refreshAllViews()
   }
 
@@ -903,7 +966,7 @@ async function bootstrap(): Promise<void> {
       const transcript = await session.result
       browserSpeech = null
       partialTranscript = ''
-      await beginTranscriptConfirmation(transcript)
+      await handleTranscript(transcript)
     } catch (error) {
       voiceState = 'idle'
       browserSpeech = null
@@ -969,7 +1032,7 @@ async function bootstrap(): Promise<void> {
 
     try {
       const transcript = await transcribePcm(pcm, config)
-      await beginTranscriptConfirmation(transcript)
+      await handleTranscript(transcript)
     } catch (error) {
       voiceState = 'idle'
       const message = error instanceof Error ? error.message : String(error)
@@ -978,6 +1041,7 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  /** 録音の開始/停止を切り替える。トーク（スマホのトークタブ・G2 のトークメニュー）専用。 */
   const toggleVoiceRecording = async () => {
     // 確認中にもう一度押したら、認識結果を捨てて録り直す
     if (voiceState === 'confirming') {
@@ -987,14 +1051,14 @@ async function bootstrap(): Promise<void> {
     if (voiceState === 'idle' && !bridge) {
       // G2 未接続: ブラウザ音声認識が使えるときだけ音声入力できる
       if (resolveEffectiveSttProvider(config, isBrowserSpeechSupported()) === 'browser') {
-        await runBrowserSpeechInput()
+        await runBrowserSpeechInput('talk')
       }
       return
     }
     if (voiceState === 'recording') {
       await stopVoiceRecordingAndSubmit()
     } else if (voiceState === 'idle') {
-      await startVoiceRecording()
+      await startVoiceRecording('talk')
     }
   }
 
@@ -1231,10 +1295,7 @@ async function bootstrap(): Promise<void> {
     if (!place) return
     // ルート検索の進行や失敗が見えるよう、先に地図画面へ戻す
     await returnToMapScreen()
-    if (await startRouteTo(place, candidateTravelMode)) return
-    // 地図画面には失敗理由が出ないため、トーク画面で知らせる
-    await showTalkOnG2()
-    await reportNavFailure(statusText, bannerText)
+    await startRouteTo(place, candidateTravelMode)
   }
 
   const handleMenuClick = async (itemID?: number) => {
