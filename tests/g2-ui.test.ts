@@ -12,9 +12,9 @@ import {
   buildMapPagePayload,
   buildModeSelectPagePayload,
   buildPlaceSelectPagePayload,
+  buildPlaceSelectTexts,
   buildRouteSelectPagePayload,
   buildTalkPagePayload,
-  formatPlaceOptionLabel,
   formatRouteOptionLabel,
   G2_MENU_ID,
   MODE_SELECT_ORDER,
@@ -257,21 +257,28 @@ const samplePlace: PlaceResult = {
   provider: 'google',
 }
 
-test('place select page passes SDK validation for 1 result and caps long lists', () => {
-  const label = formatPlaceOptionLabel(samplePlace, 0, null)
-  assert.equal(label, '1: 東京駅 千代田区丸の内1丁目')
-  assert.match(formatPlaceOptionLabel(samplePlace, 1, { lat: 35.69, lng: 139.767125 }), /^2: 東京駅 \d+m /)
+test('place select page marks the cursor, caps results and passes SDK validation', () => {
+  const long = { ...samplePlace, name: 'あ'.repeat(80), address: '長野県'.repeat(30) }
+  const many = [samplePlace, long, long, long, long, long, long]
+  const texts = buildPlaceSelectTexts(many, 1, { lat: 35.69, lng: 139.767125 })
+  const lines = texts.body.split('\n')
+  assert.equal(lines.length, 5)
+  assert.match(lines[0], /^　1: 東京駅 \d+m$/)
+  assert.match(lines[1], /^▶2: あ{15}… /)
+  assert.ok(texts.footer.length <= 24)
 
-  const single = buildPlaceSelectPagePayload([label])
-  assert.deepEqual(validateEvenHubPageContainer(single), { valid: true })
-  assert.deepEqual(single.listObject[0].itemContainer?.itemName, [label])
+  const payload = buildPlaceSelectPagePayload(texts)
+  assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
+  assert.equal(payload.textObject.filter((t) => t.isEventCapture === 1).length, 1)
+  assert.equal(buildPlaceSelectTexts([samplePlace], 0, null).body, '▶1: 東京駅')
+})
 
-  const longName = { ...samplePlace, name: 'あ'.repeat(80) }
-  const many = buildPlaceSelectPagePayload(
-    Array.from({ length: 8 }, (_, i) => formatPlaceOptionLabel(longName, i, null)),
-  )
-  assert.deepEqual(validateEvenHubPageContainer(many), { valid: true })
-  assert.equal(many.listObject[0].itemContainer?.itemCount, 5)
+test('route list rows stay within 63 UTF-8 bytes', () => {
+  const plan = sampleRoute({ hasHighway: true, hasToll: true, summary: '首都高速都心環状線・東名高速道路' })
+  const payload = buildRouteSelectPagePayload([plan], 0, { avoidHighways: false, avoidTolls: false })
+  const row = payload.listObject[0].itemContainer?.itemName?.[0] ?? ''
+  assert.ok(new TextEncoder().encode(row).length <= 63, row)
+  assert.match(row, /\[高速あり\/有料あり\]/)
 })
 
 test('resolveListSelectionIndex accepts omitted proto3 defaults and ignores scrolling', () => {

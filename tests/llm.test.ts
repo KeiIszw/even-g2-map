@@ -185,3 +185,11 @@ test('parseDirectVoiceCommand accepts short phrases without a verb', () => {
   })
   assert.deepEqual(parseDirectVoiceCommand('東京駅まで'), { action: 'navigate', destination: '東京駅' })
 })
+
+test('parseNavIntentFromReply hides xangi reply suggestions flattened onto one line', () => {
+  const { replyText, navIntent } = parseNavIntentFromReply(
+    '信州大学工学部へ車でナビを設定します。 [NAV_JSON]{"action":"navigate","destination":"信州大学工学部","mode":"driving"}[/NAV_JSON] <xangi_reply_suggestions>["歩きに変更して"]</xangi_reply_suggestions>',
+  )
+  assert.equal(replyText, '信州大学工学部へ車でナビを設定します。')
+  assert.deepEqual(navIntent, { action: 'navigate', destination: '信州大学工学部', mode: 'driving' })
+})

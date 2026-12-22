@@ -181,6 +181,8 @@ export function parseNavIntentFromReply(rawText: string): {
   navIntent?: NavIntent
 } {
   // `[NAV_JSON]{...}[/NAV_JSON]` またはコードフェンス内 JSON を検出する。
+  // xangi が画面用に付ける返信候補タグは表示しない
+  rawText = rawText.replace(/<xangi_reply_suggestions>[\s\S]*?(?:<\/xangi_reply_suggestions>|$)/g, '')
   const tagRegex = /\[NAV_JSON\]\s*(\{[\s\S]*?\})\s*\[\/NAV_JSON\]/i
   const match = rawText.match(tagRegex)
   if (!match) {

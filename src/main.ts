@@ -36,7 +36,7 @@ import {
 import {
   G2_MENU_ID,
   G2DisplayController,
-  formatPlaceOptionLabel,
+  buildPlaceSelectTexts,
   GESTURE_ICONS,
   MAX_PLACE_LIST_ITEMS,
   MAX_ROUTE_LIST_ITEMS,
@@ -171,6 +171,8 @@ async function bootstrap(): Promise<void> {
   let candidates: PlaceResult[] = []
   /** 検索時に指定された移動手段（例:「車で〇〇」）。結果を選んだ時のルート検索で使う。 */
   let candidateTravelMode: TravelMode | undefined
+  /** G2 の検索結果画面で選択中の index。 */
+  let placeCursor = 0
   /** G2 に検索結果一覧を出した時刻(ms)。直前のタップで先頭項目が誤って選ばれるのを防ぐ。 */
   let placeSelectShownAt = 0
   let chatHistory: ChatMessage[] = []
@@ -344,7 +346,11 @@ async function bootstrap(): Promise<void> {
         footer: `${GESTURE_ICONS.tap} 送信  ${GESTURE_ICONS.doubleTap} 破棄  ${GESTURE_ICONS.hold} 録り直し`,
       }
     }
-    const header = `${clockLabel()} TALK [${backendLabel(config.activeBackend)}] ${travelModeLabel(config.travelMode)}${pageMeta}`
+    // AI の返答後も検索が続いていることを G2 で分かるようにする
+    const isSearching = voiceState === 'idle' && statusLevel === 'busy' && simTimer === null
+    const header = isSearching
+      ? `${clockLabel()} ${truncate(statusText, 24)}`
+      : `${clockLabel()} TALK [${backendLabel(config.activeBackend)}] ${travelModeLabel(config.travelMode)}${pageMeta}`
     const footer = `${GESTURE_ICONS.hold} 音声  ${GESTURE_ICONS.scroll} ページ  ${GESTURE_ICONS.doubleTap} 地図`
     return {
       header,
@@ -442,7 +448,12 @@ async function bootstrap(): Promise<void> {
   }
 
   // ---- ナビゲーション操作 ---------------------------------------------------
-  const startRouteTo = async (place: PlaceResult, modeOverride?: TravelMode) => {
+  /**
+   * 場所へのルートを検索して案内を始め、G2 を地図画面にする。
+   *
+   * @returns 案内を始められたら true。失敗時は状態欄に理由を出して false
+   */
+  const startRouteTo = async (place: PlaceResult, modeOverride?: TravelMode): Promise<boolean> => {
     stopSimulation()
     if (modeOverride && modeOverride !== config.travelMode) {
       config = { ...config, travelMode: modeOverride }
@@ -469,10 +480,12 @@ async function bootstrap(): Promise<void> {
       )
       await display.showMapScreen(buildMapHudTexts())
       await refreshAllViews()
+      return true
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setStatus('err', 'ルート失敗', message)
       await refreshAllViews()
+      return false
     }
   }
 
@@ -530,6 +543,12 @@ async function bootstrap(): Promise<void> {
     await refreshAllViews()
   }
 
+  /** 現在の検索結果とカーソル位置を G2 に表示する。 */
+  const showPlaceSelectOnG2 = () =>
+    display.showPlaceSelectScreen(
+      buildPlaceSelectTexts(candidates, placeCursor, hasRealGpsFix ? fix : null),
+    )
+
   /**
    * 検索結果をスマホと G2 の両方に一覧表示し、ユーザーの選択を待つ。
    *
@@ -541,10 +560,8 @@ async function bootstrap(): Promise<void> {
     candidateTravelMode = mode
     setStatus('ok', `検索結果 ${found.length}件`, '検索結果から目的地を選んでください。')
     ui?.setActiveTab('nav')
-    const origin = hasRealGpsFix ? fix : null
-    await display.showPlaceSelectScreen(
-      found.map((place, index) => formatPlaceOptionLabel(place, index, origin)),
-    )
+    placeCursor = 0
+    await showPlaceSelectOnG2()
     placeSelectShownAt = Date.now()
     await refreshAllViews()
   }
@@ -566,6 +583,16 @@ async function bootstrap(): Promise<void> {
       setStatus('err', '検索エラー', message)
       await refreshAllViews()
     }
+  }
+
+  /**
+   * 会話からのナビ設定に失敗したことを、スマホの状態欄と会話の両方に出す。
+   * G2 のトーク画面には状態欄が無く、会話に書かないと失敗に気づけないため。
+   */
+  const reportNavFailure = async (title: string, detail: string) => {
+    setStatus('err', title, detail)
+    appendMessage('assistant', `⚠ ${detail || title}`)
+    await refreshAllViews()
   }
 
   const applyNavIntent = async (intent: NavIntent) => {
@@ -597,15 +624,20 @@ async function bootstrap(): Promise<void> {
       try {
         const found = await searchPlaces(intent.destination, fix, config)
         if (found.length === 0) {
-          setStatus('err', '目的地未検出', `「${intent.destination}」が見つかりませんでした。`)
-          await refreshAllViews()
+          await reportNavFailure('目的地未検出', `「${intent.destination}」が見つかりませんでした。`)
+          return
+        }
+        // 会話からの指示で候補が 1 件なら選ぶ余地がないので、そのまま案内を始める
+        if (found.length === 1) {
+          candidates = found
+          if (await startRouteTo(found[0], nextMode)) ui?.setActiveTab('nav')
+          else await reportNavFailure(statusText, bannerText)
           return
         }
         await presentCandidates(found, nextMode)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        setStatus('err', '目的地検索失敗', message)
-        await refreshAllViews()
+        await reportNavFailure('目的地検索失敗', `目的地を検索できませんでした: ${message}`)
       }
     }
   }
@@ -763,6 +795,9 @@ async function bootstrap(): Promise<void> {
 
       if (result.navIntent && config.autoStartNavigationFromTalk) {
         await applyNavIntent(result.navIntent)
+      } else if (result.navIntent) {
+        appendMessage('assistant', '自動ナビがオフです。スマホの「案内開始」を押すか、設定タブでオンにしてください。')
+        await refreshAllViews()
       }
     } catch (error) {
       voiceState = 'idle'
@@ -987,7 +1022,9 @@ async function bootstrap(): Promise<void> {
   // ---- Companion UI 初期化 --------------------------------------------------
   ui = mountCompanionUi(root, config, {
     onSearchPlaces: handleSearchPlaces,
-    onSelectDestination: (place) => startRouteTo(place, candidateTravelMode),
+    onSelectDestination: async (place) => {
+      await startRouteTo(place, candidateTravelMode)
+    },
     onPickDestinationOnMap: handlePickDestinationOnMap,
     onChangeTravelMode: handleChangeTravelMode,
     onChangeMapProvider: handleChangeMapProvider,
@@ -1169,21 +1206,35 @@ async function bootstrap(): Promise<void> {
   }
 
   /**
-   * 検索結果一覧でのイベント処理。タップした場所への案内を始め、ダブルタップは
-   * 何も選ばず地図へ戻る（検索結果はスマホ側に残る）。
+   * 検索結果画面でのイベント処理。上下スワイプで選び、タップでその場所への案内を始める。
+   * ダブルタップは何も選ばず地図へ戻る（検索結果はスマホ側に残る）。
    */
   const handlePlaceSelectEvent = async (event: EvenHubEvent) => {
-    if (resolveGestureEventType(event) === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+    const eventType = resolveGestureEventType(event)
+    if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
       await returnToMapScreen()
       return
     }
-    const index = resolveListSelectionIndex(event)
-    if (index === undefined || Date.now() - placeSelectShownAt < GESTURE_CLICK_GUARD_MS) return
-    const place = index < MAX_PLACE_LIST_ITEMS ? candidates[index] : undefined
+    if (
+      eventType === OsEventTypeList.SCROLL_TOP_EVENT ||
+      eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT
+    ) {
+      const lastIndex = Math.min(candidates.length, MAX_PLACE_LIST_ITEMS) - 1
+      const step = eventType === OsEventTypeList.SCROLL_TOP_EVENT ? -1 : 1
+      placeCursor = Math.max(0, Math.min(lastIndex, placeCursor + step))
+      await showPlaceSelectOnG2()
+      return
+    }
+    if (eventType !== OsEventTypeList.CLICK_EVENT) return
+    if (Date.now() - placeSelectShownAt < GESTURE_CLICK_GUARD_MS) return
+    const place = candidates[placeCursor]
     if (!place) return
     // ルート検索の進行や失敗が見えるよう、先に地図画面へ戻す
     await returnToMapScreen()
-    await startRouteTo(place, candidateTravelMode)
+    if (await startRouteTo(place, candidateTravelMode)) return
+    // 地図画面には失敗理由が出ないため、トーク画面で知らせる
+    await showTalkOnG2()
+    await reportNavFailure(statusText, bannerText)
   }
 
   const handleMenuClick = async (itemID?: number) => {
