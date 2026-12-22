@@ -88,7 +88,7 @@ import type {
   RoutePlan,
   TravelMode,
 } from './types.ts'
-import { installKeyboardViewportReset } from './viewport.ts'
+import { installKeyboardViewport } from './viewport.ts'
 import { concatPcmChunks } from './wav.ts'
 
 /** GPS 未取得時の既定プレビュー座標（東京駅）。 */
@@ -153,7 +153,7 @@ function waitForLaunchSource(bridge: EvenAppBridge, timeoutMs = 600): Promise<st
 async function bootstrap(): Promise<void> {
   const root = document.getElementById('app')
   if (!root) throw new Error('#app element not found')
-  installKeyboardViewportReset()
+  installKeyboardViewport()
 
   // 1. Even Bridge 接続と設定復元
   const bridge = await tryConnectEvenBridge()

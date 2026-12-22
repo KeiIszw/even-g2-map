@@ -41,6 +41,9 @@ import { APP_BUILD_LABEL } from './version.ts'
 
 export type CompanionTab = 'nav' | 'talk' | 'settings'
 
+/** 「貼り付け」ボタンに結果を表示しておく時間（ミリ秒）。 */
+const PASTE_FEEDBACK_MS = 2_500
+
 /** 検索結果を表示してからスクロールするまでの待ち時間（ミリ秒）。キーボードが閉じる時間に合わせる。 */
 const CANDIDATE_SCROLL_DELAY_MS = 400
 
@@ -623,6 +626,37 @@ export function mountCompanionUi(
 
   cfgSttProvider.addEventListener('change', () => {
     syncSttVisibility(cfgSttProvider.value as SttProvider)
+  })
+
+  // API キー・トークン欄に「貼り付け」ボタンを付ける。キーボードを開かずに入力できる
+  settingsForm.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach((input) => {
+    const row = document.createElement('div')
+    row.className = 'row'
+    const pasteBtn = document.createElement('button')
+    pasteBtn.type = 'button'
+    pasteBtn.textContent = '貼り付け'
+    input.replaceWith(row)
+    row.append(input, pasteBtn)
+
+    pasteBtn.addEventListener('click', async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim()
+        if (!text) {
+          pasteBtn.textContent = 'コピーなし'
+        } else {
+          input.value = text
+          pasteBtn.textContent = '貼り付け済'
+          await saveSettingsNow(false)
+        }
+      } catch {
+        // アプリ内 WebView がクリップボードの読み取りを許可しない場合は、手動の貼り付けへ誘導する
+        pasteBtn.textContent = '欄を長押し'
+        input.focus()
+      }
+      window.setTimeout(() => {
+        pasteBtn.textContent = '貼り付け'
+      }, PASTE_FEEDBACK_MS)
+    })
   })
 
   // 全入力欄の変更を自動保存へ配線する（select / checkbox は即時、テキスト系は入力中デバウンス）
