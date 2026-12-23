@@ -35,6 +35,7 @@ import {
   saveConfig,
   travelModeLabel,
 } from './config.ts'
+import { buildG2SettingsTexts, G2_SETTING_ITEMS } from './g2-settings.ts'
 import {
   G2_MENU_ID,
   G2DisplayController,
@@ -109,6 +110,9 @@ const TALK_PAGE_CHAR_BUDGET = 160
 /** マップ画面に失敗理由を出しておく時間（ミリ秒）。読み終えたらターン案内へ戻す。 */
 const MAP_NOTICE_MS = 8_000
 
+/** 地図画面に出す目的地名の最大文字数。1 行（幅 388px）で折り返さない長さ。 */
+const DESTINATION_NAME_MAX_CHARS = 16
+
 /** マップ画面の左上（252×92）に収まるお知らせの最大文字数。 */
 const MAP_NOTICE_MAX_CHARS = 30
 
@@ -182,8 +186,12 @@ async function bootstrap(): Promise<void> {
   let candidateTravelMode: TravelMode | undefined
   /** G2 の検索結果画面で選択中の index。 */
   let placeCursor = 0
-  /** G2 に検索結果一覧を出した時刻(ms)。直前のタップで先頭項目が誤って選ばれるのを防ぐ。 */
-  let placeSelectShownAt = 0
+  /** G2 の設定画面で選択中の index。 */
+  let settingsCursor = 0
+  /** 設定画面を開いた時の設定。閉じる時に比べ、必要な場合だけルートを 1 回再検索する。 */
+  let configAtSettingsOpen: AppConfig | null = null
+  /** G2 にカーソル付き一覧を出した時刻(ms)。直前のタップで先頭項目が誤って選ばれるのを防ぐ。 */
+  let cursorListShownAt = 0
   let chatHistory: ChatMessage[] = []
   let talkPageIndex = 0
   let voiceState: 'idle' | 'recording' | 'transcribing' | 'confirming' | 'thinking' = 'idle'
@@ -310,7 +318,10 @@ async function bootstrap(): Promise<void> {
     const remSec = progress?.remainingDurationSeconds ?? route.durationSeconds
     const footer = `残${remDist} ${formatDuration(remSec)} ${formatEta(remSec)}着`
 
-    return { status, turn: turnLines.join('\n'), footer }
+    const destination = config.showDestinationName
+      ? truncate(route.destination.name, DESTINATION_NAME_MAX_CHARS)
+      : ''
+    return { status, turn: turnLines.join('\n'), footer, destination }
   }
 
   const buildTalkPages = (): string[] => {
@@ -444,8 +455,6 @@ async function bootstrap(): Promise<void> {
     }
 
     const mapTexts = buildMapHudTexts()
-    // G2 メニューの「高速: 使う」等を現在の設定に合わせる
-    await display.setRoadOptions(currentRouteOptions(), mapTexts)
     const talkTexts = buildTalkHudTexts()
 
     ui?.syncState({
@@ -585,7 +594,8 @@ async function bootstrap(): Promise<void> {
 
   /** 現在の検索結果とカーソル位置を G2 に表示する。 */
   const showPlaceSelectOnG2 = () =>
-    display.showPlaceSelectScreen(
+    display.showCursorListScreen(
+      'place-select',
       buildPlaceSelectTexts(candidates, placeCursor, hasRealGpsFix ? fix : null),
     )
 
@@ -602,7 +612,7 @@ async function bootstrap(): Promise<void> {
     ui?.setActiveTab('nav')
     placeCursor = 0
     await showPlaceSelectOnG2()
-    placeSelectShownAt = Date.now()
+    cursorListShownAt = Date.now()
     await refreshAllViews()
   }
 
@@ -1172,7 +1182,6 @@ async function bootstrap(): Promise<void> {
   }
 
   // ---- G2 初期画面構築 & イベント購読 ----------------------------------------
-  await display.setRoadOptions(currentRouteOptions(), buildMapHudTexts())
   await display.initMapScreen(buildMapHudTexts())
 
   if (bridge) {
@@ -1205,6 +1214,11 @@ async function bootstrap(): Promise<void> {
       // 場所の検索結果一覧
       if (display.getScreenMode() === 'place-select') {
         void handlePlaceSelectEvent(event)
+        return
+      }
+
+      if (display.getScreenMode() === 'settings') {
+        void handleSettingsEvent(event)
         return
       }
 
@@ -1251,6 +1265,8 @@ async function bootstrap(): Promise<void> {
 
   /** 一覧画面（ルート候補・検索結果）を閉じて地図画面へ戻る。 */
   const returnToMapScreen = async () => {
+    // 戻る操作の直後に届く単発クリックで、トーク画面が開くのを防ぐ
+    ignoreSingleClickUntil = Date.now() + GESTURE_CLICK_GUARD_MS
     await display.showMapScreen(buildMapHudTexts())
     ui?.setActiveTab('nav')
     await refreshAllViews()
@@ -1296,12 +1312,76 @@ async function bootstrap(): Promise<void> {
       return
     }
     if (eventType !== OsEventTypeList.CLICK_EVENT) return
-    if (Date.now() - placeSelectShownAt < GESTURE_CLICK_GUARD_MS) return
+    if (Date.now() - cursorListShownAt < GESTURE_CLICK_GUARD_MS) return
     const place = candidates[placeCursor]
     if (!place) return
     // ルート検索の進行や失敗が見えるよう、先に地図画面へ戻す
     await returnToMapScreen()
     await startRouteTo(place, candidateTravelMode)
+  }
+
+  /** 設定画面を今の設定とカーソル位置で表示する。 */
+  const showSettingsOnG2 = (message = '') =>
+    display.showCursorListScreen('settings', buildG2SettingsTexts(config, settingsCursor, message))
+
+  const openSettingsScreen = async () => {
+    settingsCursor = 0
+    configAtSettingsOpen = config
+    await showSettingsOnG2()
+    cursorListShownAt = Date.now()
+  }
+
+  /**
+   * 設定画面を閉じて地図へ戻る。
+   * 検索条件が変わっていれば、ここで 1 回だけ再検索する（項目ごとに検索すると API の回数が増えるため）。
+   */
+  const closeSettingsScreen = async () => {
+    const before = configAtSettingsOpen
+    configAtSettingsOpen = null
+    await returnToMapScreen()
+    if (!before || !route) return
+    const providerChanged =
+      resolveEffectiveMapProvider(before) !== resolveEffectiveMapProvider(config)
+    const roadsChanged =
+      config.travelMode === 'driving' &&
+      (before.avoidHighways !== config.avoidHighways || before.avoidTolls !== config.avoidTolls)
+    if (!providerChanged && !roadsChanged) return
+    stopSimulation()
+    setMapNotice('ルート再検索中…', MAP_NOTICE_MS)
+    scheduleMapRender()
+    await rerouteCurrentDestination(true)
+  }
+
+  /** 設定画面のイベント処理。上下スワイプで選び、タップで切り替えて保存し、ダブルタップで地図へ戻る。 */
+  const handleSettingsEvent = async (event: EvenHubEvent) => {
+    const eventType = resolveGestureEventType(event)
+    if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      await closeSettingsScreen()
+      return
+    }
+    if (
+      eventType === OsEventTypeList.SCROLL_TOP_EVENT ||
+      eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT
+    ) {
+      const step = eventType === OsEventTypeList.SCROLL_TOP_EVENT ? -1 : 1
+      settingsCursor = Math.max(0, Math.min(G2_SETTING_ITEMS.length - 1, settingsCursor + step))
+      await showSettingsOnG2()
+      return
+    }
+    if (eventType !== OsEventTypeList.CLICK_EVENT) return
+    if (Date.now() - cursorListShownAt < GESTURE_CLICK_GUARD_MS) return
+
+    const next: AppConfig = { ...config, ...G2_SETTING_ITEMS[settingsCursor]?.toggle(config) }
+    if (next.mapProvider === 'google' && !next.googleMapsApiKey.trim()) {
+      await showSettingsOnG2('スマホの設定で Google APIキーを入力')
+      return
+    }
+    config = next
+    // 保存の完了を待つと表示の切り替わりが遅れるため、先に表示する
+    await showSettingsOnG2()
+    ui?.syncSettingsForm(config)
+    await saveConfig(config, bridge)
+    scheduleMapRender()
   }
 
   const handleMenuClick = async (itemID?: number) => {
@@ -1316,8 +1396,14 @@ async function bootstrap(): Promise<void> {
         await display.showRouteSelectScreen(routeCandidates, selectedRouteIndex, currentRouteOptions())
         break
       case G2_MENU_ID.BACK_FROM_ROUTE:
-      case G2_MENU_ID.BACK_FROM_PLACE:
         await returnToMapScreen()
+        break
+      case G2_MENU_ID.BACK_FROM_CURSOR_LIST:
+        if (display.getScreenMode() === 'settings') await closeSettingsScreen()
+        else await returnToMapScreen()
+        break
+      case G2_MENU_ID.OPEN_SETTINGS:
+        await openSettingsScreen()
         break
       case G2_MENU_ID.TOGGLE_HIGHWAY:
         await toggleRoadOption('avoidHighways')
@@ -1343,17 +1429,6 @@ async function bootstrap(): Promise<void> {
       }
       case G2_MENU_ID.BACK_FROM_MODE:
         await returnFromModeSelect()
-        break
-      case G2_MENU_ID.TOGGLE_MAP_PROVIDER:
-        await handleChangeMapProvider(config.mapProvider === 'osm' ? 'google' : 'osm')
-        break
-      case G2_MENU_ID.TOGGLE_ORIENTATION:
-        config = {
-          ...config,
-          orientation: config.orientation === 'heading-up' ? 'north-up' : 'heading-up',
-        }
-        await saveConfig(config, bridge)
-        scheduleMapRender()
         break
       case G2_MENU_ID.STOP_NAVIGATION:
         stopNavigation()

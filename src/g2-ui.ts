@@ -4,12 +4,14 @@
  * Even Hub SDK v0.0.16 を用いて以下の画面を切り替える:
  * 1. マップ画面（運転視界を空ける四隅 HUD。純正 Navigate を参考にコンパクト化）:
  *    - 右下 `160×124`: 1 枚の `ImageContainerProperty`（地図）
- *    - 左上 `252×92`: 矢印と距離（公共交通は路線と駅） / 右上 `152×32`: 極小ステータス / 左下 `388×46`: 残距離・ETA
+ *    - 左上 `252×92`: 矢印と距離（公共交通は路線と駅） / 右上 `152×32`: 極小ステータス
+ *    - 左下の下端 `388×34`: 残距離・ETA / そのすぐ上 `388×34`: 目的地名（設定で表示した時だけ）
  *    - 中央（x:260..408）は何も置かず、前方視界を確保する
  * 2. トークウィンドウ画面（AI 会話＆音声目的地設定）:
  *    - 全幅 `576×288`: 3 つの `TextContainerProperty`（ヘッダ / 会話本文 / 操作ヒント）
  *    - 音声認識直後は同じレイアウトで「送信 / 破棄」の確認表示（メニュー先頭に送信/破棄）
- * 3. 移動方法選択画面 / ルート候補（文字一覧）画面 / 場所の検索結果画面: 見出し + `ListContainerProperty`
+ * 3. 移動方法選択画面 / ルート候補（文字一覧）画面: 見出し + `ListContainerProperty`
+ * 4. 場所の検索結果画面 / 設定画面: カーソル付きのテキスト一覧（`TextContainerProperty` 3 枠）
  *
  * BLE 帯域保護のため、画像送信は必ず直列 `await` し、フレームハッシュが前回と一致する
  * スライスは再送をスキップする。
@@ -40,8 +42,7 @@ export const G2_MENU_ID = {
   OPEN_TALK: 1,
   // 移動方法 4 項目は 1 項目（移動方法選択画面への入口）にまとめた。ID 2〜5 は欠番のまま残す。
   OPEN_MODE_SELECT: 2,
-  TOGGLE_MAP_PROVIDER: 6,
-  TOGGLE_ORIENTATION: 7,
+  // ID 6・7（地図・向きの切替）は設定画面へ移したため欠番。
   STOP_NAVIGATION: 8,
   BACK_TO_MAP: 10,
   TOGGLE_RECORDING: 11,
@@ -56,7 +57,9 @@ export const G2_MENU_ID = {
   CONFIRM_SEND: 19,
   /** 文字起こし確認中: 認識結果を破棄する。 */
   DISCARD_TRANSCRIPT: 20,
-  BACK_FROM_PLACE: 21,
+  /** 検索結果画面・設定画面から地図へ戻る。 */
+  BACK_FROM_CURSOR_LIST: 21,
+  OPEN_SETTINGS: 22,
 } as const
 
 /** ルート候補一覧に出す最大件数（G2 の 216px 高リストに無理なく収まる行数）。 */
@@ -93,11 +96,13 @@ export const MODE_SELECT_ORDER: readonly TravelMode[] = ['walking', 'driving', '
 /** 移動方法選択リストの表示ラベル（`MODE_SELECT_ORDER` と同順）。 */
 const MODE_SELECT_LABELS = ['徒歩', '車', '自転車', '公共交通'] as const
 
-/** マップ画面テキスト 3 枠の内容（右上ステータス / 左上ターン案内 / 左下フッタ）。 */
+/** マップ画面テキストの内容（右上ステータス / 左上ターン案内 / 左下フッタ / その上の目的地名）。 */
 export interface MapHudTexts {
   status: string
   turn: string
   footer: string
+  /** 目的地名。省略すると何も表示しない。 */
+  destination?: string
 }
 
 /** マップ画面のコンテナ ID。テキスト差分更新と画像更新で同じ値を使うため一箇所に集約する。 */
@@ -106,13 +111,14 @@ const MAP_CONTAINER = {
   STATUS: { id: 2, name: 'nav-status' },
   TURN: { id: 3, name: 'nav-turn' },
   FOOTER: { id: 4, name: 'nav-footer' },
+  DESTINATION: { id: 5, name: 'nav-destination' },
 } as const
 
-/** 場所の検索結果画面のコンテナ ID。 */
-const PLACE_CONTAINER = {
-  HEADER: { id: 40, name: 'place-header' },
-  BODY: { id: 41, name: 'place-list' },
-  FOOTER: { id: 42, name: 'place-address' },
+/** カーソル付き一覧（検索結果画面・設定画面）のコンテナ ID。 */
+const CURSOR_LIST_CONTAINER = {
+  HEADER: { id: 40, name: 'cursor-header' },
+  BODY: { id: 41, name: 'cursor-list' },
+  FOOTER: { id: 42, name: 'cursor-detail' },
 } as const
 
 /**
@@ -167,14 +173,15 @@ export function resolveListSelectionIndex(
 /**
  * マップ画面の各領域（576×288 座標系）。運転視界の中央上〜中段（y:0..204）を空ける。
  * 右下マップは純正 Navigate を参考に旧 288×288 の 1/4 以下へ縮小した。
- * 左下フッタは残距離・所要時間・到着時刻の 1 行だけで、右下マップ（x:408〜）と重ならない幅に収める。
- * 高さ 46px はトーク画面の 1 行フッタと同じ。
+ * 左下フッタ（残距離・所要時間・到着時刻の 1 行）は画面の下端に付け、右下マップ（x:408〜）と重ならない幅に収める。
+ * 高さ 34px は、余白 2px を除いて 1 行（約 27px）が入る値。
  */
 export const MAP_HUD_LAYOUT = {
   map: { x: 408, y: 156, width: 160, height: 124 },
   turn: { x: 8, y: 8, width: 252, height: 92 },
   status: { x: 416, y: 8, width: 152, height: 32 },
-  footer: { x: 8, y: 236, width: 388, height: 46 },
+  destination: { x: 8, y: 220, width: 388, height: 34 },
+  footer: { x: 8, y: 254, width: 388, height: 34 },
 } as const
 
 /** トーク画面テキスト 3 枠の内容。 */
@@ -205,34 +212,8 @@ export class G2DisplayController {
   private lastImagePushedAt = 0
   private retryTimer: number | null = null
 
-  /** 地図画面のメニューに表示する高速・有料の設定。 */
-  private roadOptions: RouteOptions = { avoidHighways: false, avoidTolls: false }
-
   constructor(bridge: EvenAppBridge | null) {
     this.bridge = bridge
-  }
-
-  /**
-   * 地図画面のメニューに出す高速・有料の設定を更新する。
-   * メニューはページ構築時にしか差し替えられないため、地図表示中に値が変わった時だけ作り直す。
-   *
-   * @param texts 作り直す地図画面に表示するテキスト
-   */
-  async setRoadOptions(options: RouteOptions, texts: MapHudTexts): Promise<void> {
-    if (
-      options.avoidHighways === this.roadOptions.avoidHighways &&
-      options.avoidTolls === this.roadOptions.avoidTolls
-    ) {
-      return
-    }
-    this.roadOptions = { ...options }
-    if (!this.bridge || !this.initialized || this.currentScreen !== 'map') return
-    this.lastTexts.clear()
-    this.lastMapHash = -1
-    const ok = await this.bridge.rebuildPageContainer(
-      new RebuildPageContainer(buildMapPagePayload(texts, this.roadOptions)),
-    )
-    if (ok) this.rememberMapTexts(texts)
   }
 
   /** 現在の表示画面モードを返す。 */
@@ -254,7 +235,7 @@ export class G2DisplayController {
       return true
     }
 
-    const payload = buildMapPagePayload(texts, this.roadOptions)
+    const payload = buildMapPagePayload(texts)
     const result = await this.bridge.createStartUpPageContainer(
       new CreateStartUpPageContainer(payload),
     )
@@ -282,7 +263,7 @@ export class G2DisplayController {
 
     if (!this.bridge) return
     const ok = await this.bridge.rebuildPageContainer(
-      new RebuildPageContainer(buildMapPagePayload(texts, this.roadOptions)),
+      new RebuildPageContainer(buildMapPagePayload(texts)),
     )
     if (ok) {
       this.rememberMapTexts(texts)
@@ -390,19 +371,24 @@ export class G2DisplayController {
   }
 
   /**
-   * 場所の検索結果画面へ切り替える。すでに表示中なら、変わったテキストだけ更新する。
+   * カーソル付き一覧の画面へ切り替える。すでに表示中なら、変わったテキストだけ更新する。
    * 地図画像の送信予約は破棄する（画面が変わると画像コンテナが無くなるため）。
+   *
+   * @param screen 場所の検索結果（`place-select`）か設定（`settings`）か
    */
-  async showPlaceSelectScreen(texts: PlaceSelectTexts): Promise<void> {
-    const { HEADER, BODY, FOOTER } = PLACE_CONTAINER
-    if (this.currentScreen === 'place-select' && this.initialized) {
+  async showCursorListScreen(
+    screen: 'place-select' | 'settings',
+    texts: CursorListTexts,
+  ): Promise<void> {
+    const { HEADER, BODY, FOOTER } = CURSOR_LIST_CONTAINER
+    if (this.currentScreen === screen && this.initialized) {
       await this.upgradeTextIfChanged(HEADER.id, HEADER.name, texts.header)
       await this.upgradeTextIfChanged(BODY.id, BODY.name, texts.body)
       await this.upgradeTextIfChanged(FOOTER.id, FOOTER.name, texts.footer)
       return
     }
     this.queuedFrame = null
-    this.currentScreen = 'place-select'
+    this.currentScreen = screen
     this.lastTexts.clear()
     this.lastMapHash = -1
 
@@ -410,7 +396,7 @@ export class G2DisplayController {
       this.initialized = true
       return
     }
-    const payload = buildPlaceSelectPagePayload(texts)
+    const payload = buildCursorListPagePayload(texts)
     if (!this.initialized) {
       const result = await this.bridge.createStartUpPageContainer(
         new CreateStartUpPageContainer(payload),
@@ -424,12 +410,17 @@ export class G2DisplayController {
     this.lastTexts.set(FOOTER.id, texts.footer || ' ')
   }
 
-  /** マップ画面の 3 つのテキスト領域（ステータス/ターン/フッタ）を差分のみ更新する。 */
+  /** マップ画面のテキスト領域を差分のみ更新する。 */
   async updateMapTexts(texts: MapHudTexts): Promise<void> {
     if (this.currentScreen !== 'map') return
     await this.upgradeTextIfChanged(MAP_CONTAINER.STATUS.id, MAP_CONTAINER.STATUS.name, texts.status)
     await this.upgradeTextIfChanged(MAP_CONTAINER.TURN.id, MAP_CONTAINER.TURN.name, texts.turn)
     await this.upgradeTextIfChanged(MAP_CONTAINER.FOOTER.id, MAP_CONTAINER.FOOTER.name, texts.footer)
+    await this.upgradeTextIfChanged(
+      MAP_CONTAINER.DESTINATION.id,
+      MAP_CONTAINER.DESTINATION.name,
+      texts.destination ?? '',
+    )
   }
 
   /** 画面構築直後に送った内容を差分判定キャッシュへ記録する。 */
@@ -437,6 +428,7 @@ export class G2DisplayController {
     this.lastTexts.set(MAP_CONTAINER.STATUS.id, texts.status || ' ')
     this.lastTexts.set(MAP_CONTAINER.TURN.id, texts.turn || ' ')
     this.lastTexts.set(MAP_CONTAINER.FOOTER.id, texts.footer || ' ')
+    this.lastTexts.set(MAP_CONTAINER.DESTINATION.id, texts.destination || ' ')
   }
 
   /** トーク画面の 3 つのテキスト領域を差分のみ更新する。 */
@@ -528,15 +520,13 @@ export class G2DisplayController {
 /**
  * マップ画面（右下 160×124 地図 + 四隅の最小テキスト）のコンテナ構成を返す。
  *
- * zOrderIndex は地図→ターン→ステータス→フッタの順。イベント捕捉（ジェスチャー受信）は
+ * zOrderIndex は地図→ターン→ステータス→フッタ→目的地名の順。イベント捕捉（ジェスチャー受信）は
  * 画面で最も目に入るターン案内コンテナ 1 つだけに持たせる（SDK 規約: 1 ページ 1 つ）。
- *
- * @param options 高速・有料の設定（メニュー項目に「使う/使わない」で表示）
  */
-export function buildMapPagePayload(texts: MapHudTexts, options: RouteOptions) {
+export function buildMapPagePayload(texts: MapHudTexts) {
   const L = MAP_HUD_LAYOUT
   return {
-    containerTotalNum: 4,
+    containerTotalNum: 5,
     imageObject: [
       new ImageContainerProperty({
         xPosition: L.map.x,
@@ -588,15 +578,26 @@ export function buildMapPagePayload(texts: MapHudTexts, options: RouteOptions) {
         zOrderIndex: 4,
         isEventCapture: 0,
       }),
+      new TextContainerProperty({
+        xPosition: L.destination.x,
+        yPosition: L.destination.y,
+        width: L.destination.width,
+        height: L.destination.height,
+        paddingLength: 2,
+        containerID: MAP_CONTAINER.DESTINATION.id,
+        containerName: MAP_CONTAINER.DESTINATION.name,
+        content: texts.destination || ' ',
+        textColor: 2,
+        zOrderIndex: 5,
+        isEventCapture: 0,
+      }),
     ],
     menuObject: new MenuContainerProperty({
       menuItems: [
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_TALK, itemName: 'トーク画面' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_MODE_SELECT, itemName: '移動方法' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_ROUTE_SELECT, itemName: 'ルート一覧' }),
-        ...roadOptionMenuItems(options),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_MAP_PROVIDER, itemName: '地図切替' }),
-        new MenuItemProperty({ itemID: G2_MENU_ID.TOGGLE_ORIENTATION, itemName: '向き切替' }),
+        new MenuItemProperty({ itemID: G2_MENU_ID.OPEN_SETTINGS, itemName: '設定' }),
         new MenuItemProperty({ itemID: G2_MENU_ID.STOP_NAVIGATION, itemName: '案内終了' }),
       ],
     }),
@@ -854,8 +855,8 @@ export function buildRouteSelectPagePayload(
   }
 }
 
-/** 検索結果画面のテキスト 3 枠（操作説明 / 候補一覧 / 選択中の住所）。 */
-export interface PlaceSelectTexts {
+/** カーソル付き一覧のテキスト 3 枠（操作説明 / 項目の一覧 / 選択中の項目の補足）。 */
+export interface CursorListTexts {
   header: string
   body: string
   footer: string
@@ -878,7 +879,7 @@ export function buildPlaceSelectTexts(
   places: readonly PlaceResult[],
   cursor: number,
   origin: LatLng | null,
-): PlaceSelectTexts {
+): CursorListTexts {
   const lines = places.slice(0, MAX_PLACE_LIST_ITEMS).map((place, index) => {
     const name =
       place.name.length > PLACE_NAME_MAX_CHARS
@@ -894,8 +895,8 @@ export function buildPlaceSelectTexts(
   }
 }
 
-/** 検索結果画面のコンテナ構成を返す。候補一覧だけがイベントを受け取る（SDK 規約: 1 ページ 1 つ）。 */
-export function buildPlaceSelectPagePayload(texts: PlaceSelectTexts) {
+/** カーソル付き一覧画面のコンテナ構成を返す。一覧だけがイベントを受け取る（SDK 規約: 1 ページ 1 つ）。 */
+export function buildCursorListPagePayload(texts: CursorListTexts) {
   const zone = (
     id: number,
     name: string,
@@ -916,9 +917,9 @@ export function buildPlaceSelectPagePayload(texts: PlaceSelectTexts) {
       content: content || ' ',
       textColor,
       zOrderIndex,
-      isEventCapture: id === PLACE_CONTAINER.BODY.id ? 1 : 0,
+      isEventCapture: id === CURSOR_LIST_CONTAINER.BODY.id ? 1 : 0,
     })
-  const { HEADER, BODY, FOOTER } = PLACE_CONTAINER
+  const { HEADER, BODY, FOOTER } = CURSOR_LIST_CONTAINER
   return {
     containerTotalNum: 3,
     textObject: [
@@ -927,7 +928,7 @@ export function buildPlaceSelectPagePayload(texts: PlaceSelectTexts) {
       zone(FOOTER.id, FOOTER.name, 240, 46, texts.footer, 2, 3),
     ],
     menuObject: new MenuContainerProperty({
-      menuItems: [new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_PLACE, itemName: '戻る' })],
+      menuItems: [new MenuItemProperty({ itemID: G2_MENU_ID.BACK_FROM_CURSOR_LIST, itemName: '戻る' })],
     }),
   }
 }

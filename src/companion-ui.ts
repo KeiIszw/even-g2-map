@@ -163,6 +163,7 @@ export function mountCompanionUi(
         <div class="hud-preview" aria-label="G2 HUD プレビュー（576×288）">
           <div id="hud-turn" class="hud-zone hud-turn" style="${hudZoneStyle(MAP_HUD_LAYOUT.turn)}"></div>
           <div id="hud-status" class="hud-zone hud-status" style="${hudZoneStyle(MAP_HUD_LAYOUT.status)}"></div>
+          <div id="hud-destination" class="hud-zone hud-footer" style="${hudZoneStyle(MAP_HUD_LAYOUT.destination)}"></div>
           <div id="hud-footer" class="hud-zone hud-footer" style="${hudZoneStyle(MAP_HUD_LAYOUT.footer)}"></div>
           <canvas id="map-preview" class="hud-zone hud-map" width="160" height="124" style="${hudZoneStyle(MAP_HUD_LAYOUT.map)}"></canvas>
         </div>
@@ -360,6 +361,10 @@ export function mountCompanionUi(
               <input id="cfg-avoid-tolls" type="checkbox" />
               <span>有料道路を使わない（車ルート）</span>
             </label>
+            <label class="checkbox-row">
+              <input id="cfg-show-destination" type="checkbox" />
+              <span>G2 の地図画面に目的地名を表示</span>
+            </label>
 
             <label class="checkbox-row">
               <input id="cfg-google-static" type="checkbox" />
@@ -388,6 +393,7 @@ export function mountCompanionUi(
   const effectiveMapEl = q<HTMLParagraphElement>('#effective-map')
   const hudTurn = q<HTMLDivElement>('#hud-turn')
   const hudFooter = q<HTMLDivElement>('#hud-footer')
+  const hudDestination = q<HTMLDivElement>('#hud-destination')
   const searchForm = q<HTMLFormElement>('#search-form')
   const searchInput = q<HTMLInputElement>('#search-input')
   const candidateList = q<HTMLDivElement>('#candidate-list')
@@ -438,6 +444,7 @@ export function mountCompanionUi(
   const cfgGoogleStatic = q<HTMLInputElement>('#cfg-google-static')
   const cfgAvoidHighways = q<HTMLInputElement>('#cfg-avoid-highways')
   const cfgAvoidTolls = q<HTMLInputElement>('#cfg-avoid-tolls')
+  const cfgShowDestination = q<HTMLInputElement>('#cfg-show-destination')
 
   // 設定フォーム編集中のドラフト（バックエンド切替時に各プロファイルの入力内容を保持するため）
   let draftConfig: AppConfig = structuredClone(initialConfig)
@@ -580,6 +587,7 @@ export function mountCompanionUi(
       useGoogleStaticMapTiles: cfgGoogleStatic.checked,
       avoidHighways: cfgAvoidHighways.checked,
       avoidTolls: cfgAvoidTolls.checked,
+      showDestinationName: cfgShowDestination.checked,
     }
   }
 
@@ -701,6 +709,7 @@ export function mountCompanionUi(
     cfgGoogleStatic.checked = config.useGoogleStaticMapTiles
     cfgAvoidHighways.checked = config.avoidHighways
     cfgAvoidTolls.checked = config.avoidTolls
+    cfgShowDestination.checked = config.showDestinationName
   }
 
   // 明示的な保存ボタン: デバウンスをフラッシュして即保存する
@@ -767,6 +776,7 @@ export function mountCompanionUi(
     hudStatus.textContent = state.hudTexts.status
     hudTurn.textContent = state.hudTexts.turn
     hudFooter.textContent = state.hudTexts.footer
+    hudDestination.textContent = state.hudTexts.destination ?? ''
 
     root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.classList.toggle('active-chip', btn.dataset.mode === state.config.travelMode)

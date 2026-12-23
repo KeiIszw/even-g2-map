@@ -100,6 +100,7 @@ export function createDefaultConfig(envOverrides: BuildEnvOverrides = readBuildE
     zoom: DEFAULT_MAP_ZOOM,
     avoidHighways: false,
     avoidTolls: false,
+    showDestinationName: false,
   }
 }
 
@@ -215,6 +216,10 @@ export function mergeConfig(raw: unknown, base: AppConfig = createDefaultConfig(
     avoidHighways:
       typeof obj.avoidHighways === 'boolean' ? obj.avoidHighways : base.avoidHighways,
     avoidTolls: typeof obj.avoidTolls === 'boolean' ? obj.avoidTolls : base.avoidTolls,
+    showDestinationName:
+      typeof obj.showDestinationName === 'boolean'
+        ? obj.showDestinationName
+        : base.showDestinationName,
   }
 }
 

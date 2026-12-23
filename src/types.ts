@@ -30,7 +30,7 @@ export type MapOrientation = 'heading-up' | 'north-up'
  * G2 側の表示画面モード。
  * `mode-select` は移動方法の選択リスト、`route-select` は候補ルートの文字一覧画面。
  */
-export type ScreenMode = 'map' | 'talk' | 'mode-select' | 'route-select' | 'place-select'
+export type ScreenMode = 'map' | 'talk' | 'mode-select' | 'route-select' | 'place-select' | 'settings'
 
 /** 車ルートの道路種別オプション（高速道路・有料道路を避けるか）。 */
 export interface RouteOptions {
@@ -80,6 +80,8 @@ export interface AppConfig {
   avoidHighways: boolean
   /** 車ルートで有料道路を避けるか（既定 false = 有料道路あり）。 */
   avoidTolls: boolean
+  /** G2 の地図画面に目的地名を出すか（既定 false）。 */
+  showDestinationName: boolean
 }
 
 /** 緯度・経度の基本座標。 */

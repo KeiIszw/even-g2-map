@@ -2,7 +2,7 @@
  * Even Hub SDK ページコンテナ定義（src/g2-ui.ts）の単体テスト。
  *
  * `@evenrealities/even_hub_sdk` 本体の `validateEvenHubPageContainer` を使い、
- * 右下コンパクトマップ画面（4 コンテナ）とトーク画面が SDK 検証を通り、
+ * 右下コンパクトマップ画面（5 コンテナ）とトーク画面が SDK 検証を通り、
  * 中央の前方視界領域をどのコンテナも覆わないことを検証する。
  */
 import assert from 'node:assert/strict'
@@ -11,7 +11,7 @@ import { OsEventTypeList, validateEvenHubPageContainer } from '@evenrealities/ev
 import {
   buildMapPagePayload,
   buildModeSelectPagePayload,
-  buildPlaceSelectPagePayload,
+  buildCursorListPagePayload,
   buildPlaceSelectTexts,
   buildRouteSelectPagePayload,
   buildTalkPagePayload,
@@ -37,16 +37,17 @@ function mapPayload() {
     status: '12:00 車 OSM',
     turn: '→ 120m\n丸の内仲通り',
     footer: '残1.2km 15分 12:55着',
-  }, { avoidHighways: false, avoidTolls: false })
+    destination: '東京駅',
+  })
 }
 
-test('map page is 4 containers (mini map + 3 texts) and passes Even Hub SDK validation', () => {
+test('map page is 5 containers (mini map + 4 texts) and passes Even Hub SDK validation', () => {
   const payload = mapPayload()
 
   assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
-  assert.equal(payload.containerTotalNum, 4)
+  assert.equal(payload.containerTotalNum, 5)
   assert.equal(payload.imageObject.length, 1)
-  assert.equal(payload.textObject.length, 3)
+  assert.equal(payload.textObject.length, 4)
 
   const map = payload.imageObject[0]
   assert.equal(map.containerName, 'map-mini')
@@ -91,9 +92,14 @@ test('map page keeps the center forward-view band free and footer tall enough fo
     assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= 576 && rect.y + rect.h <= 288)
   }
 
-  // 下部フッタは G2 フォント 1 行が見切れない高さがあり、右下マップと重ならないこと
+  // 下部フッタは画面の下端に付き、余白 2px を除いて 1 行（27px）が入り、右下マップと重ならないこと
   const footer = textRects.find((r) => r.name === 'nav-footer')
-  assert.ok(footer && footer.h >= 46, `footer too short: ${JSON.stringify(footer)}`)
+  assert.ok(footer && footer.h >= 27 + 4, `footer too short: ${JSON.stringify(footer)}`)
+  assert.equal(footer.y + footer.h, 288)
+  const destination = textRects.find((r) => r.name === 'nav-destination')
+  assert.ok(destination && destination.h >= 27 + 4)
+  assert.equal(overlaps(destination, footer), false)
+  assert.equal(overlaps(destination, mapRect), false)
   assert.equal(overlaps(footer, mapRect), false, 'footer overlaps map-mini')
 })
 
@@ -116,10 +122,7 @@ test('map and talk menus collapse the four travel modes into one 移動方法 it
     'トーク画面',
     '移動方法',
     'ルート一覧',
-    '高速: 使う',
-    '有料: 使う',
-    '地図切替',
-    '向き切替',
+    '設定',
     '案内終了',
   ])
   assert.deepEqual(validateEvenHubPageContainer(mapPayload()), { valid: true })
@@ -267,7 +270,7 @@ test('place select page marks the cursor, caps results and passes SDK validation
   assert.match(lines[1], /^▶2: あ{15}… /)
   assert.ok(texts.footer.length <= 24)
 
-  const payload = buildPlaceSelectPagePayload(texts)
+  const payload = buildCursorListPagePayload(texts)
   assert.deepEqual(validateEvenHubPageContainer(payload), { valid: true })
   assert.equal(payload.textObject.filter((t) => t.isEventCapture === 1).length, 1)
   assert.equal(buildPlaceSelectTexts([samplePlace], 0, null).body, '▶1: 東京駅')
