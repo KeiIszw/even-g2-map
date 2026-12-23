@@ -401,6 +401,7 @@ test('computeRoutesGoogle sends routeModifiers only for driving and returns mult
   )
   assert.equal(driving.length, 2)
   assert.equal(bodies[0].computeAlternativeRoutes, true)
+  assert.equal(bodies[0].polylineQuality, 'HIGH_QUALITY')
   assert.deepEqual(bodies[0].routeModifiers, { avoidHighways: true, avoidTolls: true })
   assert.match(headers[0]['X-Goog-FieldMask'], /routes\.description/)
   assert.match(headers[0]['X-Goog-FieldMask'], /routes\.travelAdvisory\.tollInfo/)

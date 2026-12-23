@@ -6,6 +6,7 @@ import test from 'node:test'
 import {
   bearingDegrees,
   computeNavProgress,
+  distanceToPolylineMeters,
   decodePolyline,
   distanceMeters,
   formatDistance,
@@ -124,6 +125,21 @@ test('computeNavProgress detects arrival and off-route states', () => {
 
   const offRoute = computeNavProgress({ lat: 35.681, lng: 139.763 }, route)
   assert.equal(offRoute.offRoute, true)
+})
+
+test('distanceToPolylineMeters measures to the segment, not only its vertices', () => {
+  // 約 1.1km 離れた 2 頂点の中間。頂点までは 500m 以上あるが、線の上にいる
+  const line = [
+    { lat: 35.68, lng: 139.76 },
+    { lat: 35.69, lng: 139.76 },
+  ]
+  assert.ok(distanceToPolylineMeters({ lat: 35.685, lng: 139.76 }, line) < 1)
+  const side = distanceToPolylineMeters({ lat: 35.685, lng: 139.761 }, line)
+  assert.ok(Math.abs(side - 90) < 2)
+  // 線の端より先では、端の点までの距離になる
+  const beyond = distanceToPolylineMeters({ lat: 35.691, lng: 139.76 }, line)
+  assert.ok(Math.abs(beyond - 111) < 2)
+  assert.ok(distanceToPolylineMeters({ lat: 35.681, lng: 139.76 }, [line[0]]) > 100)
 })
 
 test('formatDistance and formatDuration produce compact Japanese labels', () => {

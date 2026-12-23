@@ -66,6 +66,7 @@ import {
   reverseGeocode,
   searchPlaces,
 } from './maps.ts'
+import { RerouteGate } from './reroute.ts'
 import {
   effectiveSttLabel,
   isBrowserSpeechSupported,
@@ -204,6 +205,7 @@ async function bootstrap(): Promise<void> {
   let simTimer: number | null = null
   let simPolyIndex = 0
   let rerouting = false
+  const rerouteGate = new RerouteGate()
 
   const display = new G2DisplayController(bridge)
 
@@ -301,7 +303,7 @@ async function bootstrap(): Promise<void> {
       turnLines.push(`↑ ${nextDist}`)
     }
     if (progress?.offRoute) {
-      turnLines.push('※ 再計算中…')
+      turnLines.push(rerouting ? '※ 再計算中…' : '※ ルート外')
     }
 
     const remDist = formatDistance(progress?.remainingDistanceMeters ?? route.distanceMeters)
@@ -428,8 +430,13 @@ async function bootstrap(): Promise<void> {
   const refreshAllViews = async () => {
     if (route) {
       progress = computeNavProgress(fix, route)
-      // 実 GPS でルートから大きく逸脱したら自動リルートを試みる
-      if (progress.offRoute && hasRealGpsFix && !rerouting && simTimer === null) {
+      // 実 GPS でルートから外れ続けたら自動で再検索する（API の使いすぎを防ぐため間隔を空ける）
+      if (
+        hasRealGpsFix &&
+        !rerouting &&
+        simTimer === null &&
+        rerouteGate.shouldReroute(progress.offRoute, Date.now())
+      ) {
         void rerouteCurrentDestination()
       }
     } else {
@@ -500,6 +507,7 @@ async function bootstrap(): Promise<void> {
       const plan = plans[0]
       if (!plan) throw new Error('ルートが見つかりませんでした。')
       applyRouteCandidates(plans)
+      rerouteGate.reset()
       candidates = []
       // 静止中でも出発方向を向くように初期ヘディングをルート先方向へ合わせる
       if (plan.polyline.length >= 2) {
@@ -1148,8 +1156,7 @@ async function bootstrap(): Promise<void> {
       const mapChanged =
         resolveEffectiveMapProvider(prev) !== resolveEffectiveMapProvider(config) ||
         (resolveEffectiveMapProvider(config) === 'google' &&
-          (prev.googleMapsApiKey !== config.googleMapsApiKey ||
-            prev.useGoogleStaticMapTiles !== config.useGoogleStaticMapTiles))
+          prev.googleMapsApiKey !== config.googleMapsApiKey)
       // 高速・有料の回避設定が変わったら、車ルートで案内中の場合だけ再検索する
       const roadOptionsChanged =
         prev.avoidHighways !== config.avoidHighways || prev.avoidTolls !== config.avoidTolls

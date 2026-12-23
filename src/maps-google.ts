@@ -155,6 +155,8 @@ export async function computeRoutesGoogle(
     languageCode: 'ja',
     units: 'METRIC',
     computeAlternativeRoutes: true,
+    // 既定の概略線は実際の道路からずれ、ルート上でも逸脱と誤判定し得るため、詳細な線を求める
+    polylineQuality: 'HIGH_QUALITY',
   }
 
   // DRIVE 時は交通状況を考慮したルーティングを有効化（TRANSIT/WALK/BICYCLE では指定不可）。

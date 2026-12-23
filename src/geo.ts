@@ -125,6 +125,38 @@ export function metersPerPixel(lat: number, zoom: number): number {
 }
 
 /**
+ * 地点から折れ線までの最短距離（メートル）を返す。
+ *
+ * 直線道路では頂点の間隔が数百 m 空くため、頂点ではなく線分までの距離を測る。
+ * 地点の周辺を平面とみなす近似なので、遠い線分ほど誤差が増える（逸脱判定の距離では無視できる）。
+ *
+ * @param line 1 点以上の折れ線。1 点だけならその点までの距離、空なら Infinity
+ */
+export function distanceToPolylineMeters(point: LatLng, line: LatLng[]): number {
+  const metersPerDegree = (EARTH_RADIUS_M * Math.PI) / 180
+  const lngScale = metersPerDegree * Math.cos((point.lat * Math.PI) / 180)
+  // 地点を原点とした平面座標（x: 東、y: 北、単位 m）
+  const local = line.map((p) => ({
+    x: (p.lng - point.lng) * lngScale,
+    y: (p.lat - point.lat) * metersPerDegree,
+  }))
+  if (local.length === 1) return Math.hypot(local[0].x, local[0].y)
+
+  let nearest = Infinity
+  for (let i = 0; i + 1 < local.length; i += 1) {
+    const start = local[i]
+    const dx = local[i + 1].x - start.x
+    const dy = local[i + 1].y - start.y
+    const lengthSquared = dx * dx + dy * dy
+    // 線分上で原点に最も近い位置（0 = 始点、1 = 終点）
+    const t =
+      lengthSquared > 0 ? Math.max(0, Math.min(1, -(start.x * dx + start.y * dy) / lengthSquared)) : 0
+    nearest = Math.min(nearest, Math.hypot(start.x + t * dx, start.y + t * dy))
+  }
+  return nearest
+}
+
+/**
  * 現在地とルート計画から、現在の案内ステップ・次ターン距離・残り時間・逸脱有無を計算する。
  *
  * @param fix 現在地（緯度・経度）
@@ -144,16 +176,8 @@ export function computeNavProgress(fix: Pick<GeoFix, 'lat' | 'lng'>, route: Rout
     }
   }
 
-  // 1. ポリライン上で現在地に最も近い頂点を探し、ルート逸脱を判定する
-  let minPolyDist = Infinity
-  if (route.polyline.length > 0) {
-    for (const pt of route.polyline) {
-      const d = distanceMeters(fix, pt)
-      if (d < minPolyDist) minPolyDist = d
-    }
-  } else {
-    minPolyDist = 0
-  }
+  // 1. 経路の線までの最短距離から、ルート逸脱を判定する
+  const distanceToRoute = route.polyline.length > 0 ? distanceToPolylineMeters(fix, route.polyline) : 0
 
   // 2. 各ステップの終点（＝次の曲がり角位置）との距離および区間中点から最適ステップを選ぶ
   let bestIndex = 0
@@ -199,7 +223,7 @@ export function computeNavProgress(fix: Pick<GeoFix, 'lat' | 'lng'>, route: Rout
     distanceToNextManeuverMeters: Math.round(distToTurn),
     remainingDistanceMeters: Math.round(remainingDistance),
     remainingDurationSeconds: Math.round(remainingDuration),
-    offRoute: minPolyDist > OFF_ROUTE_THRESHOLD_M,
+    offRoute: distanceToRoute > OFF_ROUTE_THRESHOLD_M,
     arrived: false,
   }
 }
